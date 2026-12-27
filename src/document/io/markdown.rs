@@ -763,13 +763,13 @@ fn parse_inline_rec(input: &str, base: &TextFormat, out: &mut Vec<Run>) {
         }
 
         // Strikethrough: ~~...~~
-        if rest.starts_with("~~") {
-            if let Some(close_rel) = find_closing_delim(&rest[2..], "~~") {
+        if let Some(after_open) = rest.strip_prefix("~~") {
+            if let Some(close_rel) = find_closing_delim(after_open, "~~") {
                 if close_rel > 0 {
                     flush_plain(&mut plain, out);
                     let mut fmt = base.clone();
                     fmt.strikethrough = true;
-                    parse_inline_rec(&rest[2..2 + close_rel], &fmt, out);
+                    parse_inline_rec(&after_open[..close_rel], &fmt, out);
                     i += 2 + close_rel + 2;
                     continue;
                 }

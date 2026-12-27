@@ -562,6 +562,7 @@ fn galley_char_offset_from_row_col(galley: &egui::Galley, target_row: usize, col
 
 /// Move the caret vertically by one visual line (up if `dir < 0`, down if `dir > 0`),
 /// crossing smoothly between paragraphs while preserving content-relative `preferred_x`.
+#[allow(clippy::too_many_arguments)]
 fn move_vertical_one_line(
     doc: &Document,
     sel: &mut DocSelection,
@@ -1324,13 +1325,13 @@ fn compute_cursor_line_col(
     }
 }
 
-/// Draw the 22px Darkline horizontal ruler aligned to the active document's page width and zoom.
+/// Draw the 22px horizontal ruler aligned to the active document's page width and zoom.
 #[allow(dead_code)]
 pub fn show_ruler(ui: &mut Ui, state: &mut AppState, theme: &ThemeColors) {
     show_ruler_with_offset(ui, state, theme, 0.0);
 }
 
-/// Draw the 22px Darkline horizontal ruler aligned to the active document's page width, zoom,
+/// Draw the 22px horizontal ruler aligned to the active document's page width, zoom,
 /// and horizontal canvas scroll offset (`scroll_x`).
 pub fn show_ruler_with_offset(
     ui: &mut Ui,
@@ -2052,7 +2053,8 @@ pub fn show_editor_canvas(
                                         {
                                             let elapsed =
                                                 view.caret_blink_anchor.elapsed().as_millis();
-                                            let visible = (elapsed / CARET_BLINK_MS) % 2 == 0;
+                                            let visible =
+                                                (elapsed / CARET_BLINK_MS).is_multiple_of(2);
                                             if visible {
                                                 let snapped_x = final_caret
                                                     .min
@@ -2593,7 +2595,7 @@ pub fn show_editor_canvas(
                         }
                     }
 
-                    // Darkline right-click context menu.
+                    // Right-click context menu.
                     let has_selection = !state.active_tab().selection.is_collapsed();
                     canvas_resp.context_menu(|ui| {
                         ui.set_min_width(176.0);

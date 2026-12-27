@@ -6,6 +6,7 @@ mod recovery;
 mod settings;
 mod state;
 mod ui;
+mod updater;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -68,15 +69,11 @@ fn main() -> eframe::Result {
         }
     };
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(APP_TITLE)
-        .with_decorations(false)
-        .with_inner_size([1320.0, 840.0])
-        .with_min_inner_size([860.0, 560.0])
-        .with_app_id("dev.woolymelon.WoolyDocs");
-    if let Some(icon) = assets_embed::load_app_icon() {
-        viewport = viewport.with_icon(icon);
-    }
+    let viewport = wooly_ui::chrome::default_viewport_builder(
+        APP_TITLE,
+        "dev.woolymelon.WoolyDocs",
+        assets_embed::load_app_icon(),
+    );
 
     let native_options = eframe::NativeOptions {
         viewport,

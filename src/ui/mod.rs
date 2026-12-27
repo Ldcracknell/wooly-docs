@@ -1,4 +1,4 @@
-//! egui application shell: Darkline layout around [`AppState`].
+//! egui application shell: Wooly UI layout around [`AppState`].
 
 pub mod dialogs;
 pub mod editor_view;
@@ -8,7 +8,7 @@ pub mod theme;
 pub mod top_bar;
 pub mod widgets;
 
-pub use theme::{apply_theme, ThemeColors};
+pub use theme::{apply_theme, resolve_theme, ThemeColors};
 
 use crate::assets_embed::{install_fonts, IconAtlas};
 use crate::document::editor::{self, FindOptions, FormatOp};
@@ -18,30 +18,46 @@ use crate::document::templates::DocTemplate;
 use crate::document::{
     Block, BlockStyle, DocPosition, DocSelection, ImageBlock, TableBlock, TextAlign, ViewMode,
 };
-use crate::recovery;
-use crate::settings::{self, ColorTheme};
+use crate::recovery::{self, RecoveryEntry};
+use crate::settings::{self, SIDEBAR_MAX_W, SIDEBAR_MIN_W};
 use crate::state::AppState;
-use dialogs::{DialogOutcome, ModalDialog};
+use crate::updater::{self, UpdateApplyResult, UpdateCheckResult, UpdateInfo};
+use dialogs::{DialogOutcome, ModalDialog, PendingOverwrite, UpdateDialogState};
 use editor_view::{EditorContextAction, EditorViewState};
 use inspector_panel::{InspectorAction, InspectorPanelState};
 use outline_panel::{OutlineAction, OutlinePanelState};
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+#[cfg(not(test))]
 use std::time::{Duration, Instant};
 use top_bar::TopBarAction;
+use wooly_ui::chrome::{
+    handle_csd_resize, paint_csd_border, paint_drop_files_overlay, show_sidebar_resize_handle,
+    translate_text_clipboard_shortcuts, ToastState, OPTIONS_BAR_HEIGHT, STATUS_HUD_HEIGHT,
+    TOP_BAR_HEIGHT, WORKSPACE_TOOLBAR_HEIGHT,
+};
 
-const TOAST_DURATION: Duration = Duration::from_millis(2400);
 #[cfg(not(test))]
 const AUTOSAVE_SECS: u64 = 30;
-const SIDEBAR_MIN_W: f32 = 196.0;
-const SIDEBAR_MAX_W: f32 = 360.0;
 
-static CSD_BORDER_LAYER_ID: std::sync::LazyLock<egui::LayerId> = std::sync::LazyLock::new(|| {
-    egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::unique("wooly_docs_csd_window_border"),
-    )
-});
+const DOC_SAVE_EXTENSIONS: &[&str] = &[
+    "wdoc", "json", "md", "markdown", "docx", "html", "htm", "pdf", "txt",
+];
+
+enum UpdateWorkerEvent {
+    CheckDone {
+        result: Result<UpdateCheckResult, String>,
+        silent: bool,
+    },
+    ApplyDone(Result<UpdateApplyResult, String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveTabOutcome {
+    Saved,
+    NeedsOverwriteConfirm,
+    CanceledOrFailed,
+}
 
 pub struct WoolyApp {
     pub state: AppState,
@@ -53,10 +69,17 @@ pub struct WoolyApp {
     modal: Option<ModalDialog>,
     pending_clean_close: Vec<u64>,
     pending_open_paths: Vec<PathBuf>,
+    pending_recovery: Vec<RecoveryEntry>,
+    pending_update: Option<UpdateInfo>,
+    update_tx: Sender<UpdateWorkerEvent>,
+    update_rx: Receiver<UpdateWorkerEvent>,
+    update_in_flight: bool,
+    pending_manual_update_check: bool,
+    pending_download: Option<(egui::Context, UpdateInfo)>,
     recovery_dir: PathBuf,
     #[cfg(not(test))]
     last_autosave_check: Instant,
-    toast: Option<(Cow<'static, str>, Instant)>,
+    toast: ToastState,
     allow_close: bool,
     theme_applied: bool,
     options_initialized: bool,
@@ -77,6 +100,7 @@ impl WoolyApp {
         apply_theme(&cc.egui_ctx, &theme);
 
         let recovery_dir = recovery::recovery_dir();
+        let (update_tx, update_rx) = mpsc::channel();
         let mut app = Self {
             state,
             atlas: IconAtlas::new(),
@@ -87,10 +111,17 @@ impl WoolyApp {
             modal: None,
             pending_clean_close: Vec::new(),
             pending_open_paths: open_paths,
+            pending_recovery: Vec::new(),
+            pending_update: None,
+            update_tx,
+            update_rx,
+            update_in_flight: false,
+            pending_manual_update_check: false,
+            pending_download: None,
             recovery_dir: recovery_dir.clone(),
             #[cfg(not(test))]
             last_autosave_check: Instant::now(),
-            toast: None,
+            toast: ToastState::new(),
             allow_close: false,
             theme_applied: true,
             options_initialized: true,
@@ -103,7 +134,17 @@ impl WoolyApp {
 
         let recovered = recovery::load_manifest(&recovery_dir);
         if !recovered.is_empty() {
-            app.modal = Some(ModalDialog::CrashRecovery { entries: recovered });
+            app.pending_recovery = recovered;
+            app.show_crash_recovery_modal();
+        } else if let Some(log) = updater::take_windows_update_failure_log() {
+            app.modal = Some(ModalDialog::Alert {
+                title: "Update failed".to_string(),
+                message: format!("The previous self-update could not complete:\n\n{log}"),
+            });
+        }
+
+        if app.state.settings.check_updates_on_launch {
+            app.spawn_check_updates(cc.egui_ctx.clone(), true);
         }
 
         app
@@ -115,6 +156,7 @@ impl WoolyApp {
             "wooly-docs-test-recovery-{}",
             std::process::id()
         ));
+        let (update_tx, update_rx) = mpsc::channel();
         Self {
             state,
             atlas: IconAtlas::new(),
@@ -125,8 +167,15 @@ impl WoolyApp {
             modal: None,
             pending_clean_close: Vec::new(),
             pending_open_paths: Vec::new(),
+            pending_recovery: Vec::new(),
+            pending_update: None,
+            update_tx,
+            update_rx,
+            update_in_flight: false,
+            pending_manual_update_check: false,
+            pending_download: None,
             recovery_dir: dir,
-            toast: None,
+            toast: ToastState::new(),
             allow_close: false,
             theme_applied: false,
             options_initialized: false,
@@ -135,6 +184,151 @@ impl WoolyApp {
             current_page: 1,
             total_pages: 1,
             last_canvas_width: 900.0,
+        }
+    }
+
+    fn show_crash_recovery_modal(&mut self) {
+        self.modal = Some(ModalDialog::CrashRecovery {
+            entries: self.pending_recovery.clone(),
+        });
+    }
+
+    fn spawn_check_updates(&mut self, ctx: egui::Context, silent: bool) {
+        if self.update_in_flight {
+            if !silent {
+                self.pending_manual_update_check = true;
+            }
+            return;
+        }
+        self.update_in_flight = true;
+        self.pending_manual_update_check = false;
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            let result = match updater::check_for_update() {
+                Ok(Some(check)) => Ok(check),
+                Ok(None) => Err(
+                    "No compatible update package is available for this platform.".to_string(),
+                ),
+                Err(err) => Err(format!("{err:#}")),
+            };
+            let _ = tx.send(UpdateWorkerEvent::CheckDone { result, silent });
+            ctx.request_repaint();
+        });
+    }
+
+    fn begin_update_download(&mut self, ctx: &egui::Context, info: UpdateInfo) {
+        self.modal = Some(ModalDialog::Update(UpdateDialogState::Downloading {
+            version: info.version.to_string(),
+        }));
+        if self.update_in_flight {
+            self.pending_download = Some((ctx.clone(), info));
+        } else {
+            self.start_download_and_apply(ctx.clone(), info);
+        }
+    }
+
+    fn start_download_and_apply(&mut self, ctx: egui::Context, info: UpdateInfo) {
+        self.update_in_flight = true;
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            let result = updater::download_and_apply(&info).map_err(|err| format!("{err:#}"));
+            let _ = tx.send(UpdateWorkerEvent::ApplyDone(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_update_events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.update_rx.try_recv() {
+            match event {
+                UpdateWorkerEvent::CheckDone { result, silent } => {
+                    self.update_in_flight = false;
+                    let effective_silent = silent && !self.pending_manual_update_check;
+                    self.pending_manual_update_check = false;
+                    if let Some((dl_ctx, info)) = self.pending_download.take() {
+                        self.start_download_and_apply(dl_ctx, info);
+                        continue;
+                    }
+                    if effective_silent {
+                        if self.modal.is_none() {
+                            match result {
+                                Ok(UpdateCheckResult::UpdateAvailable(info)) => {
+                                    self.modal = Some(ModalDialog::Update(
+                                        UpdateDialogState::Available(info),
+                                    ));
+                                }
+                                Ok(UpdateCheckResult::ManualUpdateAvailable {
+                                    version,
+                                    tag_name,
+                                    release_page_url,
+                                }) => {
+                                    self.modal = Some(ModalDialog::Update(
+                                        UpdateDialogState::ManualAvailable {
+                                            version: version.to_string(),
+                                            tag_name,
+                                            release_page_url,
+                                        },
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        let next = match result {
+                            Ok(UpdateCheckResult::UpToDate { version }) => {
+                                UpdateDialogState::UpToDate {
+                                    current_version: version.to_string(),
+                                }
+                            }
+                            Ok(UpdateCheckResult::UpdateAvailable(info)) => {
+                                UpdateDialogState::Available(info)
+                            }
+                            Ok(UpdateCheckResult::ManualUpdateAvailable {
+                                version,
+                                tag_name,
+                                release_page_url,
+                            }) => UpdateDialogState::ManualAvailable {
+                                version: version.to_string(),
+                                tag_name,
+                                release_page_url,
+                            },
+                            Ok(_) => UpdateDialogState::Error(
+                                "Received an unrecognized update check response.".to_string(),
+                            ),
+                            Err(err) => UpdateDialogState::Error(err),
+                        };
+                        self.modal = Some(ModalDialog::Update(next));
+                    }
+                }
+                UpdateWorkerEvent::ApplyDone(result) => {
+                    self.update_in_flight = false;
+                    match result {
+                        Ok(UpdateApplyResult::ReadyToRelaunch { exe, args }) => {
+                            self.persist_settings_sync();
+                            if let Err(err) = updater::spawn_relaunch_helper(&exe, &args) {
+                                self.modal = Some(ModalDialog::Update(UpdateDialogState::Error(
+                                    format!("{err:#}"),
+                                )));
+                            } else {
+                                self.allow_close = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
+                        Ok(UpdateApplyResult::ExitForWindowsReplace) => {
+                            self.persist_settings_sync();
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Ok(_) => {
+                            self.modal = Some(ModalDialog::Update(UpdateDialogState::Error(
+                                "Received an unrecognized update apply response.".to_string(),
+                            )));
+                        }
+                        Err(err) => {
+                            self.modal = Some(ModalDialog::Update(UpdateDialogState::Error(err)));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -168,13 +362,16 @@ impl WoolyApp {
         self.editor_view.retain_image_textures_for_tabs(&ids);
     }
 
-    fn show_toast(&mut self, msg: impl Into<Cow<'static, str>>) {
-        self.toast = Some((msg.into(), Instant::now()));
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast.show(msg);
     }
 
     fn persist_settings(&self) {
-        #[cfg(not(test))]
         settings::save_settings(&self.state.settings);
+    }
+
+    fn persist_settings_sync(&self) {
+        settings::save_settings_sync(&self.state.settings);
     }
 
     fn refresh_find_matches(&mut self) {
@@ -313,50 +510,92 @@ impl WoolyApp {
             })
     }
 
-    fn save_tab(&mut self, tab_id: u64, force_dialog: bool) -> bool {
+    fn save_tab(&mut self, tab_id: u64, force_dialog: bool) -> SaveTabOutcome {
+        self.save_tab_with_context(tab_id, force_dialog, false, Vec::new(), false)
+    }
+
+    fn save_tab_with_context(
+        &mut self,
+        tab_id: u64,
+        force_dialog: bool,
+        close_after: bool,
+        remaining: Vec<u64>,
+        quit_after: bool,
+    ) -> SaveTabOutcome {
         let existing_path = self
             .state
             .tab_by_id(tab_id)
             .and_then(|t| t.doc.path.clone());
-        let target_path = if !force_dialog && existing_path.is_some() {
-            existing_path
-        } else {
-            let suggested = self
-                .state
-                .tab_by_id(tab_id)
-                .map(|t| {
-                    let base = t
-                        .doc
-                        .path
-                        .as_deref()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("{}.wdoc", sanitize_filename(&t.doc.title)));
-                    base
-                })
-                .unwrap_or_else(|| "Untitled.wdoc".to_string());
-
-            let mut dialog = rfd::FileDialog::new()
-                .set_title("Save Document")
-                .set_file_name(suggested)
-                .add_filter("Wooly Document (*.wdoc)", &["wdoc"])
-                .add_filter("Markdown (*.md)", &["md"])
-                .add_filter("Word Document (*.docx)", &["docx"])
-                .add_filter("HTML (*.html)", &["html"])
-                .add_filter("Plain Text (*.txt)", &["txt"]);
-            if let Some(dir) = self.initial_dialog_dir() {
-                dialog = dialog.set_directory(dir);
+        if !force_dialog {
+            if let Some(path) = existing_path {
+                return if self.write_tab_to_path(tab_id, path) {
+                    SaveTabOutcome::Saved
+                } else {
+                    SaveTabOutcome::CanceledOrFailed
+                };
             }
-            dialog.save_file()
+        }
+
+        let suggested = self
+            .state
+            .tab_by_id(tab_id)
+            .map(|t| {
+                t.doc
+                    .path
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{}.wdoc", sanitize_filename(&t.doc.title)))
+            })
+            .unwrap_or_else(|| "Untitled.wdoc".to_string());
+
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Save Document")
+            .set_file_name(suggested)
+            .add_filter("Wooly Document (*.wdoc)", &["wdoc"])
+            .add_filter("Markdown (*.md)", &["md"])
+            .add_filter("Word Document (*.docx)", &["docx"])
+            .add_filter("HTML (*.html)", &["html"])
+            .add_filter("Plain Text (*.txt)", &["txt"]);
+        if let Some(dir) = self.initial_dialog_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else {
+            return SaveTabOutcome::CanceledOrFailed;
         };
 
-        let Some(mut path) = target_path else {
-            return false;
-        };
-        if path.extension().is_none() {
-            path.set_extension("wdoc");
+        self.handle_picked_save_path(tab_id, path, close_after, remaining, quit_after)
+    }
+
+    fn handle_picked_save_path(
+        &mut self,
+        tab_id: u64,
+        mut path: PathBuf,
+        close_after: bool,
+        remaining: Vec<u64>,
+        quit_after: bool,
+    ) -> SaveTabOutcome {
+        if append_default_extension_if_missing(&mut path, "wdoc", DOC_SAVE_EXTENSIONS) {
+            self.modal = Some(ModalDialog::OverwriteConfirm {
+                path,
+                pending: PendingOverwrite::Save {
+                    tab_id,
+                    close_after,
+                    remaining,
+                    quit_after,
+                },
+            });
+            return SaveTabOutcome::NeedsOverwriteConfirm;
         }
+        if self.write_tab_to_path(tab_id, path) {
+            SaveTabOutcome::Saved
+        } else {
+            SaveTabOutcome::CanceledOrFailed
+        }
+    }
+
+    fn write_tab_to_path(&mut self, tab_id: u64, path: PathBuf) -> bool {
         let Some(doc_clone) = self.state.tab_by_id(tab_id).map(|t| t.doc.clone()) else {
             return false;
         };
@@ -424,14 +663,30 @@ impl WoolyApp {
         if let Some(dir) = self.initial_dialog_dir() {
             dialog = dialog.set_directory(dir);
         }
-        let Some(mut path) = dialog.save_file() else {
+        let Some(path) = dialog.save_file() else {
             return;
         };
-        if path.extension().is_none() {
-            path.set_extension(format.extension());
+        self.handle_picked_export_path(path, format);
+    }
+
+    fn handle_picked_export_path(&mut self, mut path: PathBuf, format: ExportFormat) {
+        if append_default_extension_if_missing(
+            &mut path,
+            format.extension(),
+            export_known_extensions(format),
+        ) {
+            self.modal = Some(ModalDialog::OverwriteConfirm {
+                path,
+                pending: PendingOverwrite::Export { format },
+            });
+            return;
         }
+        self.write_export_to_path(&path, format);
+    }
+
+    fn write_export_to_path(&mut self, path: &Path, format: ExportFormat) {
         let doc = self.state.active_tab().doc.clone();
-        match io::export_document(&doc, &path, format) {
+        match io::export_document(&doc, path, format) {
             Ok(()) => {
                 let name = path
                     .file_name()
@@ -502,6 +757,13 @@ impl WoolyApp {
     }
 
     fn request_close_tabs(&mut self, tab_ids: Vec<u64>, quit_after: bool) {
+        if quit_after
+            && (!self.pending_recovery.is_empty()
+                || matches!(self.modal, Some(ModalDialog::CrashRecovery { .. })))
+        {
+            self.show_crash_recovery_modal();
+            return;
+        }
         let mut dirty = Vec::new();
         let mut clean = Vec::new();
         for id in tab_ids {
@@ -522,7 +784,6 @@ impl WoolyApp {
             self.prune_closed_tab_textures();
             if quit_after {
                 self.allow_close = true;
-                recovery::clear_recovery_dir(&self.recovery_dir);
             }
         } else {
             // Defer closing clean tabs until dirty tabs are confirmed so Cancel keeps everything intact.
@@ -533,6 +794,37 @@ impl WoolyApp {
             });
         }
         self.state.find.dirty = true;
+    }
+
+    fn finish_unsaved_tab_closed(
+        &mut self,
+        ctx: &egui::Context,
+        tab_id: u64,
+        remaining: Vec<u64>,
+        quit_after: bool,
+    ) {
+        recovery::remove_recovery_tab(&self.recovery_dir, tab_id);
+        self.state.close_tab(tab_id);
+        self.editor_view.clear_transient_on_tab_switch();
+        self.prune_closed_tab_textures();
+        if remaining.is_empty() {
+            self.flush_pending_clean_close();
+            if quit_after {
+                if let Some(info) = self.pending_update.take() {
+                    self.begin_update_download(ctx, info);
+                } else if !self.pending_recovery.is_empty() {
+                    self.show_crash_recovery_modal();
+                } else {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        } else {
+            self.modal = Some(ModalDialog::UnsavedChanges {
+                tab_queue: remaining,
+                quit_after,
+            });
+        }
     }
 
     fn flush_pending_clean_close(&mut self) {
@@ -760,6 +1052,18 @@ impl WoolyApp {
                 self.modal = Some(ModalDialog::PageSetup { draft });
             }
             TopBarAction::Quit => {
+                if matches!(
+                    self.modal,
+                    Some(ModalDialog::Update(UpdateDialogState::Downloading { .. }))
+                ) {
+                    return;
+                }
+                if !self.pending_recovery.is_empty()
+                    || matches!(self.modal, Some(ModalDialog::CrashRecovery { .. }))
+                {
+                    self.show_crash_recovery_modal();
+                    return;
+                }
                 let all_ids: Vec<u64> = self.state.tabs.iter().map(|t| t.id).collect();
                 self.request_close_tabs(all_ids, true);
                 if self.allow_close {
@@ -1158,6 +1462,14 @@ impl WoolyApp {
                 self.state.settings.tab_zen_mode = enabled;
                 self.persist_settings();
             }
+            TopBarAction::SetCheckUpdatesOnLaunch(enabled) => {
+                self.state.settings.check_updates_on_launch = enabled;
+                self.persist_settings();
+            }
+            TopBarAction::CheckUpdates => {
+                self.modal = Some(ModalDialog::Update(UpdateDialogState::Checking));
+                self.spawn_check_updates(ctx.clone(), false);
+            }
         }
     }
 
@@ -1432,7 +1744,11 @@ impl WoolyApp {
             DialogOutcome::None => {}
             DialogOutcome::Close => {
                 self.modal = None;
-                self.focus_editor(ctx);
+                if !self.pending_recovery.is_empty() {
+                    self.show_crash_recovery_modal();
+                } else {
+                    self.focus_editor(ctx);
+                }
             }
             DialogOutcome::CreateFromTemplate(tpl) => {
                 self.modal = None;
@@ -1536,21 +1852,20 @@ impl WoolyApp {
                 quit_after,
             } => {
                 self.modal = None;
-                if self.save_tab(tab_id, false) {
-                    recovery::remove_recovery_tab(&self.recovery_dir, tab_id);
-                    self.state.close_tab(tab_id);
-                    if remaining.is_empty() {
-                        self.flush_pending_clean_close();
-                        if quit_after {
-                            self.allow_close = true;
-                            recovery::clear_recovery_dir(&self.recovery_dir);
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    } else {
-                        self.modal = Some(ModalDialog::UnsavedChanges {
-                            tab_queue: remaining,
-                            quit_after,
-                        });
+                match self.save_tab_with_context(
+                    tab_id,
+                    false,
+                    true,
+                    remaining.clone(),
+                    quit_after,
+                ) {
+                    SaveTabOutcome::Saved => {
+                        self.finish_unsaved_tab_closed(ctx, tab_id, remaining, quit_after);
+                    }
+                    SaveTabOutcome::NeedsOverwriteConfirm => {}
+                    SaveTabOutcome::CanceledOrFailed => {
+                        self.pending_clean_close.clear();
+                        self.pending_update = None;
                     }
                 }
             }
@@ -1560,47 +1875,115 @@ impl WoolyApp {
                 quit_after,
             } => {
                 self.modal = None;
-                recovery::remove_recovery_tab(&self.recovery_dir, tab_id);
-                self.state.close_tab(tab_id);
-                if remaining.is_empty() {
-                    self.flush_pending_clean_close();
-                    if quit_after {
-                        self.allow_close = true;
-                        recovery::clear_recovery_dir(&self.recovery_dir);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                } else {
-                    self.modal = Some(ModalDialog::UnsavedChanges {
-                        tab_queue: remaining,
-                        quit_after,
-                    });
-                }
+                self.finish_unsaved_tab_closed(ctx, tab_id, remaining, quit_after);
             }
             DialogOutcome::UnsavedCancel => {
                 self.modal = None;
                 self.pending_clean_close.clear();
+                self.pending_update = None;
                 self.focus_editor(ctx);
             }
             DialogOutcome::RecoverTabs(entries) => {
                 self.modal = None;
                 let mut recovered = 0usize;
+                let mut failed = Vec::new();
                 for entry in entries {
-                    if let Ok(doc) = recovery::load_recovery_entry(&self.recovery_dir, &entry) {
-                        self.state.add_tab(doc);
-                        self.state.active_tab_mut().mark_modified();
-                        recovered += 1;
+                    match recovery::load_recovery_entry(&self.recovery_dir, &entry) {
+                        Ok(doc) => {
+                            self.state.add_tab(doc);
+                            self.state.active_tab_mut().mark_modified();
+                            recovered += 1;
+                        }
+                        Err(_) => {
+                            failed.push(entry);
+                        }
                     }
                 }
-                recovery::clear_recovery_dir(&self.recovery_dir);
-                if recovered > 0 {
-                    self.show_toast(format!("Recovered {recovered} document(s)"));
+                self.pending_recovery = failed;
+                if self.pending_recovery.is_empty() {
+                    recovery::clear_recovery_dir(&self.recovery_dir);
+                    if recovered > 0 {
+                        self.show_toast(format!("Recovered {recovered} document(s)"));
+                    }
+                    if let Some(info) = self.pending_update.take() {
+                        self.handle_dialog_outcome(ctx, DialogOutcome::DownloadUpdate(info));
+                        return;
+                    }
+                } else {
+                    self.modal = Some(ModalDialog::Alert {
+                        title: "Could not recover tabs".to_string(),
+                        message: "Some recovered documents could not be decoded. The recovery files were kept.".to_string(),
+                    });
                 }
                 self.focus_editor(ctx);
             }
             DialogOutcome::DiscardRecovery => {
                 self.modal = None;
+                self.pending_recovery.clear();
                 recovery::clear_recovery_dir(&self.recovery_dir);
+                if let Some(info) = self.pending_update.take() {
+                    self.handle_dialog_outcome(ctx, DialogOutcome::DownloadUpdate(info));
+                    return;
+                }
                 self.focus_editor(ctx);
+            }
+            DialogOutcome::ConfirmOverwrite { path, pending } => {
+                self.modal = None;
+                match pending {
+                    PendingOverwrite::Save {
+                        tab_id,
+                        close_after,
+                        remaining,
+                        quit_after,
+                    } => {
+                        if self.write_tab_to_path(tab_id, path) {
+                            if close_after {
+                                self.finish_unsaved_tab_closed(ctx, tab_id, remaining, quit_after);
+                            }
+                        } else if close_after {
+                            self.pending_clean_close.clear();
+                            self.pending_update = None;
+                        }
+                    }
+                    PendingOverwrite::Export { format } => {
+                        self.write_export_to_path(&path, format);
+                    }
+                }
+            }
+            DialogOutcome::CancelOverwrite { pending } => {
+                self.modal = None;
+                if matches!(pending, PendingOverwrite::Save { close_after: true, .. }) {
+                    self.pending_clean_close.clear();
+                    self.pending_update = None;
+                }
+                self.focus_editor(ctx);
+            }
+            DialogOutcome::DownloadUpdate(info) => {
+                if !self.pending_recovery.is_empty() {
+                    self.pending_update = Some(info);
+                    self.show_crash_recovery_modal();
+                    return;
+                }
+                let dirty: Vec<u64> = self
+                    .state
+                    .tabs
+                    .iter()
+                    .filter(|t| t.modified)
+                    .map(|t| t.id)
+                    .collect();
+                if !dirty.is_empty() {
+                    self.pending_update = Some(info);
+                    self.pending_clean_close.clear();
+                    self.modal = Some(ModalDialog::UnsavedChanges {
+                        tab_queue: dirty,
+                        quit_after: true,
+                    });
+                } else {
+                    self.begin_update_download(ctx, info);
+                }
+            }
+            DialogOutcome::OpenUrl(url) => {
+                updater::open_https_url(&url);
             }
         }
     }
@@ -1742,76 +2125,6 @@ impl WoolyApp {
         }
     }
 
-    fn handle_csd_resize(
-        &self,
-        ctx: &egui::Context,
-        modal_open: bool,
-        maximized: bool,
-        rect: egui::Rect,
-        hover_pos: Option<egui::Pos2>,
-        primary_pressed: bool,
-    ) {
-        if modal_open || maximized || self.editor_view.dragging_selection {
-            return;
-        }
-        let Some(pos) = hover_pos else {
-            return;
-        };
-        if !rect.is_positive() {
-            return;
-        }
-        const EDGE: f32 = 5.0;
-        const TOP_EDGE: f32 = 3.0;
-        let left = (pos.x - rect.left()).abs() <= EDGE;
-        let right = (rect.right() - pos.x).abs() <= EDGE;
-        let top = (pos.y - rect.top()).abs() <= TOP_EDGE;
-        let bottom = (rect.bottom() - pos.y).abs() <= EDGE;
-
-        let dir = match (left, right, top, bottom) {
-            (true, false, true, false) => Some((
-                egui::ResizeDirection::NorthWest,
-                egui::CursorIcon::ResizeNwSe,
-            )),
-            (false, true, true, false) => Some((
-                egui::ResizeDirection::NorthEast,
-                egui::CursorIcon::ResizeNeSw,
-            )),
-            (true, false, false, true) => Some((
-                egui::ResizeDirection::SouthWest,
-                egui::CursorIcon::ResizeNeSw,
-            )),
-            (false, true, false, true) => Some((
-                egui::ResizeDirection::SouthEast,
-                egui::CursorIcon::ResizeNwSe,
-            )),
-            (true, false, false, false) => Some((
-                egui::ResizeDirection::West,
-                egui::CursorIcon::ResizeHorizontal,
-            )),
-            (false, true, false, false) => Some((
-                egui::ResizeDirection::East,
-                egui::CursorIcon::ResizeHorizontal,
-            )),
-            (false, false, true, false) => Some((
-                egui::ResizeDirection::North,
-                egui::CursorIcon::ResizeVertical,
-            )),
-            (false, false, false, true) => Some((
-                egui::ResizeDirection::South,
-                egui::CursorIcon::ResizeVertical,
-            )),
-            _ => None,
-        };
-        if let Some((resize_dir, cursor)) = dir {
-            if !ctx.egui_is_using_pointer() {
-                ctx.set_cursor_icon(cursor);
-                if primary_pressed {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
-                }
-            }
-        }
-    }
-
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
         for file in dropped {
@@ -1829,6 +2142,22 @@ impl WoolyApp {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
+        if matches!(
+            self.modal,
+            Some(ModalDialog::Update(UpdateDialogState::Downloading { .. }))
+        ) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        if !self.pending_recovery.is_empty()
+            || matches!(self.modal, Some(ModalDialog::CrashRecovery { .. }))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !matches!(self.modal, Some(ModalDialog::CrashRecovery { .. })) {
+                self.show_crash_recovery_modal();
+            }
+            return;
+        }
         let dirty: Vec<u64> = self
             .state
             .tabs
@@ -1838,6 +2167,7 @@ impl WoolyApp {
             .collect();
         if !dirty.is_empty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_clean_close.clear();
             self.modal = Some(ModalDialog::UnsavedChanges {
                 tab_queue: dirty,
                 quit_after: true,
@@ -1845,33 +2175,30 @@ impl WoolyApp {
             return;
         }
         self.allow_close = true;
-        recovery::clear_recovery_dir(&self.recovery_dir);
     }
 
     #[cfg(not(test))]
     fn tick_autosave(&mut self, ctx: &egui::Context) {
-        if self.last_autosave_check.elapsed() < Duration::from_secs(AUTOSAVE_SECS) {
+        if !self.pending_recovery.is_empty() {
+            return;
+        }
+        let interval = Duration::from_secs(AUTOSAVE_SECS);
+        let elapsed = self.last_autosave_check.elapsed();
+        if elapsed < interval {
+            if self.state.tabs.iter().any(|t| t.needs_autosave()) {
+                ctx.request_repaint_after(interval.saturating_sub(elapsed));
+            }
             return;
         }
         self.last_autosave_check = Instant::now();
         let dir = self.recovery_dir.clone();
         for tab in &mut self.state.tabs {
-            if tab.needs_autosave() {
-                if recovery::save_recovery_tab(&dir, tab.id, &tab.doc).is_ok() {
-                    tab.autosaved_revision = tab.revision;
-                }
+            if tab.needs_autosave() && recovery::save_recovery_tab(&dir, tab.id, &tab.doc).is_ok() {
+                tab.autosaved_revision = tab.revision;
             }
         }
-        if self.state.any_tab_modified() {
-            ctx.request_repaint_after(Duration::from_secs(AUTOSAVE_SECS));
-        }
-    }
-
-    fn expire_toast(&mut self) {
-        if let Some((_, at)) = &self.toast {
-            if at.elapsed() >= TOAST_DURATION {
-                self.toast = None;
-            }
+        if self.state.tabs.iter().any(|t| t.needs_autosave()) {
+            ctx.request_repaint_after(interval);
         }
     }
 
@@ -1881,7 +2208,7 @@ impl WoolyApp {
             ctx.options_mut(|o| o.zoom_with_keyboard = false);
             self.options_initialized = true;
         }
-        self.expire_toast();
+        self.poll_update_events(&ctx);
         if !self.pending_open_paths.is_empty() && self.modal.is_none() {
             let paths = std::mem::take(&mut self.pending_open_paths);
             for p in paths {
@@ -2006,7 +2333,7 @@ impl WoolyApp {
         // Because NativeOptions::clipboard_shortcuts is false, forward Ctrl+C/X/V to focused
         // egui::TextEdit widgets (Find/Replace bar, modals, header/footer inputs, table cells).
         if ctx.egui_wants_keyboard_input() {
-            translate_text_clipboard_shortcuts(&ctx);
+            translate_text_clipboard_shortcuts(&ctx, read_system_clipboard_text);
         }
 
         let (maximized, hover_pos, primary_pressed, content_rect) = ctx.input(|i| {
@@ -2017,9 +2344,9 @@ impl WoolyApp {
                 i.content_rect(),
             )
         });
-        self.handle_csd_resize(
+        handle_csd_resize(
             &ctx,
-            self.modal.is_some(),
+            self.modal.is_some() || self.editor_view.dragging_selection,
             maximized,
             content_rect,
             hover_pos,
@@ -2036,7 +2363,7 @@ impl WoolyApp {
 
         // Top CSD tab strip (exact 38px height matching wooly-paint: 5px top + 28px bar + 5px bottom)
         egui::Panel::top("tab_strip")
-            .exact_size(38.0)
+            .exact_size(TOP_BAR_HEIGHT)
             .frame(widgets::panel_frame(&theme, egui::Margin::symmetric(8, 5)))
             .show(ui, |ui| {
                 top_bar::show_tab_strip(ui, &self.state, &mut self.atlas, &theme, &mut actions);
@@ -2126,7 +2453,7 @@ impl WoolyApp {
             self.handle_inspector_action(&ctx, inspector_action);
         }
 
-        // Central inset Darkline workspace card
+        // Central inset workspace card
         let mut ctx_action: Option<EditorContextAction> = None;
         let mut open_link: Option<String> = None;
 
@@ -2147,10 +2474,18 @@ impl WoolyApp {
                     } else {
                         36.0
                     };
-                    let primary_h = if show_toolbars { 36.0 } else { 0.0 };
-                    let secondary_h = if show_toolbars { 30.0 } else { 0.0 };
+                    let primary_h = if show_toolbars {
+                        WORKSPACE_TOOLBAR_HEIGHT
+                    } else {
+                        0.0
+                    };
+                    let secondary_h = if show_toolbars {
+                        OPTIONS_BAR_HEIGHT
+                    } else {
+                        0.0
+                    };
                     let ruler_h = if show_ruler { 22.0 } else { 0.0 };
-                    let hud_h = 24.0;
+                    let hud_h = STATUS_HUD_HEIGHT;
 
                     let mut y = card.top();
 
@@ -2166,7 +2501,7 @@ impl WoolyApp {
                                 ui.horizontal_centered(|ui| {
                                     top_bar::show_primary_toolbar(
                                         ui,
-                                        &mut self.state,
+                                        &self.state,
                                         &mut self.atlas,
                                         &theme,
                                         &mut actions,
@@ -2193,7 +2528,7 @@ impl WoolyApp {
                                 ui.horizontal_centered(|ui| {
                                     top_bar::show_secondary_toolbar(
                                         ui,
-                                        &mut self.state,
+                                        &self.state,
                                         &mut self.atlas,
                                         &theme,
                                         &mut actions,
@@ -2306,7 +2641,7 @@ impl WoolyApp {
                             ui.horizontal_centered(|ui| {
                                 top_bar::show_status_hud(
                                     ui,
-                                    &mut self.state,
+                                    &self.state,
                                     &theme,
                                     self.cursor_line_col,
                                     self.current_page,
@@ -2322,29 +2657,18 @@ impl WoolyApp {
                             egui::vec2(110.0, 24.0),
                         );
                         ui.scope_builder(egui::UiBuilder::new().max_rect(pill_rect), |ui| {
-                            if widgets::compact_action_button(ui, &theme, "Exit Focus (Esc)", false)
-                            {
+                            if widgets::toolbar_action_button(
+                                ui,
+                                &theme,
+                                "Exit Focus (Esc)",
+                                false,
+                            ) {
                                 actions.push(TopBarAction::ToggleFocusMode);
                             }
                         });
                     }
 
-                    if let Some((msg, started)) = self.toast.as_ref() {
-                        let elapsed = started.elapsed();
-                        if elapsed < TOAST_DURATION {
-                            let rem = (TOAST_DURATION - elapsed).as_secs_f32();
-                            let alpha = (rem / 0.35).clamp(0.0, 1.0);
-                            paint_floating_toast(&ctx, &theme, canvas_rect, msg.as_ref(), alpha);
-                            if rem <= 0.36 {
-                                ctx.request_repaint();
-                            } else {
-                                ctx.request_repaint_after(
-                                    (TOAST_DURATION - elapsed)
-                                        .saturating_sub(Duration::from_millis(350)),
-                                );
-                            }
-                        }
-                    }
+                    self.toast.show_ui(&ctx, &theme, canvas_rect);
                 });
             });
 
@@ -2385,17 +2709,15 @@ impl WoolyApp {
         }
 
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-            paint_drop_files_overlay(&ctx, &theme, self.editor_view.last_viewport_rect);
-        }
-
-        if !maximized {
-            ctx.layer_painter(*CSD_BORDER_LAYER_ID).rect_stroke(
-                content_rect,
-                egui::CornerRadius::ZERO,
-                egui::Stroke::new(1.0, theme.border_subtle),
-                egui::StrokeKind::Inside,
+            paint_drop_files_overlay(
+                &ctx,
+                &theme,
+                self.editor_view.last_viewport_rect,
+                "Drop document to open (.wdoc, .md, .docx, .html, .txt)",
             );
         }
+
+        paint_csd_border(&ctx, &theme, content_rect, maximized);
     }
 }
 
@@ -2403,17 +2725,54 @@ impl eframe::App for WoolyApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_ui(ui);
     }
+
+    fn on_exit(&mut self) {
+        if self.allow_close && self.pending_recovery.is_empty() {
+            recovery::clear_recovery_dir(&self.recovery_dir);
+        }
+        settings::save_settings(&self.state.settings);
+        settings::flush_settings();
+    }
 }
 
-fn resolve_theme(ctx: &egui::Context, pref: ColorTheme) -> ThemeColors {
-    match pref {
-        ColorTheme::Dark => ThemeColors::DARK,
-        ColorTheme::Light => ThemeColors::LIGHT,
-        ColorTheme::System => match ctx.system_theme() {
-            Some(egui::Theme::Light) => ThemeColors::LIGHT,
-            _ => ThemeColors::DARK,
-        },
+fn export_known_extensions(format: ExportFormat) -> &'static [&'static str] {
+    match format {
+        ExportFormat::Wdoc => &["wdoc"],
+        ExportFormat::Markdown => &["md", "markdown"],
+        ExportFormat::Docx => &["docx"],
+        ExportFormat::Html => &["html", "htm"],
+        ExportFormat::Pdf => &["pdf"],
+        ExportFormat::PlainText => &["txt"],
     }
+}
+
+fn has_known_extension(path: &Path, known: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| known.iter().any(|k| e.eq_ignore_ascii_case(k)))
+}
+
+/// Append `default_ext` when `path` lacks a known extension.
+/// Returns `true` when the resulting path already exists on disk (requiring in-app confirmation).
+fn append_default_extension_if_missing(
+    path: &mut PathBuf,
+    default_ext: &str,
+    known: &[&str],
+) -> bool {
+    if has_known_extension(path, known) {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+        .unwrap_or_default();
+    if name.is_empty() {
+        path.set_extension(default_ext);
+    } else {
+        path.set_file_name(format!("{name}.{default_ext}"));
+    }
+    path.exists()
 }
 
 fn active_table_block_and_row(tab: &crate::state::TabDoc) -> Option<(usize, usize)> {
@@ -2452,138 +2811,6 @@ fn sanitize_filename(name: &str) -> String {
         "Untitled".to_string()
     } else {
         cleaned
-    }
-}
-
-fn show_sidebar_resize_handle(
-    ctx: &egui::Context,
-    id: &'static str,
-    edge_x: f32,
-    y_range: egui::Rangef,
-    theme: &ThemeColors,
-) -> Option<(f32, bool)> {
-    let rect = egui::Rect::from_x_y_ranges((edge_x - 3.0)..=(edge_x + 3.0), y_range);
-    let mut out = None;
-    egui::Area::new(egui::Id::unique(id))
-        .order(egui::Order::Foreground)
-        .fixed_pos(rect.min)
-        .show(ctx, |ui| {
-            let (handle_rect, resp) =
-                ui.allocate_exact_size(rect.size(), egui::Sense::click_and_drag());
-            if resp.hovered() || resp.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                let color = if resp.dragged() {
-                    theme.focus_ring
-                } else {
-                    theme.border_strong
-                };
-                ui.painter()
-                    .vline(handle_rect.center().x, handle_rect.y_range(), egui::Stroke::new(2.0, color));
-            }
-            if resp.dragged() || resp.drag_stopped() {
-                out = Some((resp.drag_delta().x, resp.drag_stopped()));
-            }
-        });
-    out
-}
-
-fn paint_floating_toast(
-    ctx: &egui::Context,
-    theme: &ThemeColors,
-    canvas_rect: egui::Rect,
-    message: &str,
-    alpha: f32,
-) {
-    let a = (alpha * 245.0).round() as u8;
-    let fill = egui::Color32::from_rgba_unmultiplied(
-        theme.bg_elevated.r(),
-        theme.bg_elevated.g(),
-        theme.bg_elevated.b(),
-        a,
-    );
-    let stroke_color = egui::Color32::from_rgba_unmultiplied(
-        theme.border_strong.r(),
-        theme.border_strong.g(),
-        theme.border_strong.b(),
-        a,
-    );
-    let text_color = egui::Color32::from_rgba_unmultiplied(
-        theme.text_primary.r(),
-        theme.text_primary.g(),
-        theme.text_primary.b(),
-        a,
-    );
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::unique("wooly_docs_toast"),
-    ));
-    let galley = painter.layout_no_wrap(
-        message.to_owned(),
-        egui::FontId::proportional(12.0),
-        text_color,
-    );
-    let pad = egui::vec2(14.0, 7.0);
-    let size = galley.size() + pad * 2.0;
-    let center = egui::pos2(canvas_rect.center().x, canvas_rect.bottom() - 28.0);
-    let rect = egui::Rect::from_center_size(center, size);
-    painter.rect_filled(rect, egui::CornerRadius::same(7), fill);
-    painter.rect_stroke(
-        rect,
-        egui::CornerRadius::same(7),
-        egui::Stroke::new(1.0, stroke_color),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(rect.min + pad, galley, text_color);
-}
-
-fn paint_drop_files_overlay(
-    ctx: &egui::Context,
-    theme: &ThemeColors,
-    viewport_rect: egui::Rect,
-) {
-    let rect = if viewport_rect.is_positive() {
-        viewport_rect
-    } else {
-        ctx.content_rect()
-    };
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::unique("wooly_docs_drop_overlay"),
-    ));
-    painter.rect_filled(
-        rect,
-        egui::CornerRadius::same(8),
-        egui::Color32::from_black_alpha(150),
-    );
-    painter.rect_stroke(
-        rect.shrink(12.0),
-        egui::CornerRadius::same(8),
-        egui::Stroke::new(2.0, theme.accent),
-        egui::StrokeKind::Inside,
-    );
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "Drop document to open (.wdoc, .md, .docx, .html, .txt)",
-        egui::FontId::proportional(15.0),
-        theme.text_primary,
-    );
-}
-
-fn translate_text_clipboard_shortcuts(ctx: &egui::Context) {
-    let is_cut = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::X));
-    if is_cut {
-        ctx.input_mut(|i| i.events.push(egui::Event::Cut));
-    }
-    let is_copy = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C));
-    if is_copy {
-        ctx.input_mut(|i| i.events.push(egui::Event::Copy));
-    }
-    let is_paste = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::V));
-    if is_paste {
-        if let Some(text) = read_system_clipboard_text() {
-            ctx.input_mut(|i| i.events.push(egui::Event::Paste(text)));
-        }
     }
 }
 
@@ -2630,6 +2857,7 @@ fn write_system_clipboard_text(text: &str) {
 mod tests {
     use super::*;
     use crate::document::{Document, PaperTheme};
+    use crate::settings::ColorTheme;
     use egui_kittest::Harness;
 
     static VISUAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2800,7 +3028,7 @@ mod tests {
         assert_eq!(harness.state().state.tabs.len(), 1);
 
         // 1. Click the "+" New tab button in the top tab strip
-        let plus_rect = harness.get_by_label("New tab (Ctrl+N)").rect();
+        let plus_rect = harness.get_by_label("New tab").rect();
         let pos = plus_rect.center();
         harness.hover_at(pos);
         harness.step();
@@ -2992,5 +3220,252 @@ mod tests {
             app.handle_dialog_outcome(&ctx, DialogOutcome::UnsavedCancel);
             assert_eq!(app.state.tabs.len(), 2, "cancelling must leave all tabs intact");
         }
+    }
+
+    #[test]
+    fn pending_recovery_blocks_quit_and_preserves_recovery_files_on_exit() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let ctx = egui::Context::default();
+        let state = AppState::new_with_doc(Document::new_blank());
+        let mut app = WoolyApp::new_for_test(state, ThemeColors::DARK);
+        let dir = std::env::temp_dir().join(format!(
+            "wooly_docs_close_recovery_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        app.recovery_dir = dir.clone();
+
+        let mut doc = Document::new_blank();
+        doc.title = "Recovered".to_string();
+        recovery::save_recovery_tab(&dir, 42, &doc).unwrap();
+        let entries = recovery::load_manifest(&dir);
+        assert_eq!(entries.len(), 1);
+        app.pending_recovery = entries;
+
+        // Quit must show CrashRecovery and must NOT allow close or clear recovery files.
+        app.handle_top_bar_action(&ctx, TopBarAction::Quit);
+        assert!(!app.allow_close);
+        assert!(matches!(app.modal, Some(ModalDialog::CrashRecovery { .. })));
+        assert_eq!(recovery::load_manifest(&dir).len(), 1);
+
+        // Even if on_exit runs while pending_recovery is non-empty, recovery files stay intact.
+        eframe::App::on_exit(&mut app);
+        assert_eq!(recovery::load_manifest(&dir).len(), 1);
+
+        // After discarding recovery and quitting cleanly, on_exit clears recovery dir.
+        app.handle_dialog_outcome(&ctx, DialogOutcome::DiscardRecovery);
+        assert!(app.pending_recovery.is_empty());
+        recovery::save_recovery_tab(&dir, 99, &doc).unwrap();
+        app.handle_top_bar_action(&ctx, TopBarAction::Quit);
+        assert!(app.allow_close);
+        eframe::App::on_exit(&mut app);
+        assert!(recovery::load_manifest(&dir).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overwrite_confirm_triggers_on_auto_appended_extension_and_cancel_clears_pending_state() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let ctx = egui::Context::default();
+        let state = AppState::new_with_doc(Document::new_blank());
+        let mut app = WoolyApp::new_for_test(state, ThemeColors::DARK);
+        let dir = std::env::temp_dir().join(format!(
+            "wooly_docs_overwrite_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let existing_wdoc = dir.join("report.wdoc");
+        std::fs::write(&existing_wdoc, b"old").unwrap();
+        let tab_id = app.state.active_tab().id;
+        app.pending_clean_close = vec![999];
+
+        // Picking "report" (without extension) when "report.wdoc" already exists -> OverwriteConfirm.
+        let outcome = app.handle_picked_save_path(
+            tab_id,
+            dir.join("report"),
+            true,
+            Vec::new(),
+            true,
+        );
+        assert_eq!(outcome, SaveTabOutcome::NeedsOverwriteConfirm);
+        match &app.modal {
+            Some(ModalDialog::OverwriteConfirm { path, pending }) => {
+                assert_eq!(path, &existing_wdoc);
+                assert!(matches!(
+                    pending,
+                    PendingOverwrite::Save {
+                        tab_id: id,
+                        close_after: true,
+                        ..
+                    } if *id == tab_id
+                ));
+            }
+            other => panic!("expected OverwriteConfirm, got {other:?}"),
+        }
+
+        // Canceling overwrite clears pending_clean_close & pending_update.
+        let pending = match app.modal.take() {
+            Some(ModalDialog::OverwriteConfirm { pending, .. }) => pending,
+            _ => unreachable!(),
+        };
+        app.handle_dialog_outcome(&ctx, DialogOutcome::CancelOverwrite { pending });
+        assert!(app.pending_clean_close.is_empty());
+        assert!(app.pending_update.is_none());
+
+        // Export auto-append also triggers OverwriteConfirm when existing file exists.
+        let existing_pdf = dir.join("handout.pdf");
+        std::fs::write(&existing_pdf, b"%PDF-1.4").unwrap();
+        app.handle_picked_export_path(dir.join("handout"), ExportFormat::Pdf);
+        match &app.modal {
+            Some(ModalDialog::OverwriteConfirm { path, pending }) => {
+                assert_eq!(path, &existing_pdf);
+                assert!(matches!(
+                    pending,
+                    PendingOverwrite::Export {
+                        format: ExportFormat::Pdf
+                    }
+                ));
+            }
+            other => panic!("expected Export OverwriteConfirm, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_update_install_queues_unsaved_changes_and_cancel_clears_pending_update() {
+        let ctx = egui::Context::default();
+        let state = AppState::new_with_doc(Document::new_blank());
+        let mut app = WoolyApp::new_for_test(state, ThemeColors::DARK);
+        app.state.active_tab_mut().mark_modified();
+
+        let info = UpdateInfo {
+            version: updater::Version::new(9, 9, 9),
+            tag_name: "v9.9.9".to_string(),
+            release_page_url: "https://github.com/Ldcracknell/wooly-docs/releases/tag/v9.9.9"
+                .to_string(),
+            download_url: "https://example.invalid/wooly-docs-9.9.9-linux-arch-x86_64.tar.gz"
+                .to_string(),
+            asset_name: "wooly-docs-9.9.9-linux-arch-x86_64.tar.gz".to_string(),
+            checksum_url: Some(
+                "https://example.invalid/wooly-docs-9.9.9-linux-arch-x86_64.tar.gz.sha256"
+                    .to_string(),
+            ),
+        };
+
+        app.handle_dialog_outcome(&ctx, DialogOutcome::DownloadUpdate(info.clone()));
+        assert!(app.pending_update.is_some());
+        assert!(matches!(
+            app.modal,
+            Some(ModalDialog::UnsavedChanges {
+                quit_after: true,
+                ..
+            })
+        ));
+
+        app.handle_dialog_outcome(&ctx, DialogOutcome::UnsavedCancel);
+        assert!(app.pending_update.is_none());
+        assert!(app.modal.is_none());
+
+        // Silent update check opens modal only when no other modal is open.
+        app.modal = Some(ModalDialog::DocStats);
+        app.update_tx
+            .send(UpdateWorkerEvent::CheckDone {
+                result: Ok(UpdateCheckResult::UpdateAvailable(info.clone())),
+                silent: true,
+            })
+            .unwrap();
+        app.poll_update_events(&ctx);
+        assert!(matches!(app.modal, Some(ModalDialog::DocStats)));
+
+        app.modal = None;
+        app.update_tx
+            .send(UpdateWorkerEvent::CheckDone {
+                result: Ok(UpdateCheckResult::UpdateAvailable(info)),
+                silent: true,
+            })
+            .unwrap();
+        app.poll_update_events(&ctx);
+        assert!(matches!(
+            app.modal,
+            Some(ModalDialog::Update(UpdateDialogState::Available(_)))
+        ));
+
+        // ManualUpdateAvailable opens ManualAvailable on both silent and manual checks.
+        app.modal = None;
+        app.update_tx
+            .send(UpdateWorkerEvent::CheckDone {
+                result: Ok(UpdateCheckResult::ManualUpdateAvailable {
+                    version: updater::Version::new(9, 9, 9),
+                    tag_name: "v9.9.9".to_string(),
+                    release_page_url:
+                        "https://github.com/Ldcracknell/wooly-docs/releases/tag/v9.9.9".to_string(),
+                }),
+                silent: true,
+            })
+            .unwrap();
+        app.poll_update_events(&ctx);
+        assert!(matches!(
+            app.modal,
+            Some(ModalDialog::Update(UpdateDialogState::ManualAvailable {
+                ref version,
+                ref tag_name,
+                ..
+            })) if version == "9.9.9" && tag_name == "v9.9.9"
+        ));
+
+        app.modal = None;
+        app.update_tx
+            .send(UpdateWorkerEvent::CheckDone {
+                result: Ok(UpdateCheckResult::ManualUpdateAvailable {
+                    version: updater::Version::new(9, 9, 9),
+                    tag_name: "v9.9.9".to_string(),
+                    release_page_url:
+                        "https://github.com/Ldcracknell/wooly-docs/releases/tag/v9.9.9".to_string(),
+                }),
+                silent: false,
+            })
+            .unwrap();
+        app.poll_update_events(&ctx);
+        assert!(matches!(
+            app.modal,
+            Some(ModalDialog::Update(UpdateDialogState::ManualAvailable { .. }))
+        ));
+    }
+
+    #[test]
+    fn window_controls_render_left_to_right_minimize_maximize_close() {
+        let _guard = VISUAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use egui_kittest::kittest::Queryable;
+
+        let state = AppState::new_with_doc(Document::new_blank());
+        let app = WoolyApp::new_for_test(state, ThemeColors::DARK);
+        let mut harness = harness_for(app);
+        harness.step();
+        harness.step();
+
+        let min_rect = harness.get_by_label("Minimize").rect();
+        let max_rect = harness.get_by_label("Maximize").rect();
+        let close_rect = harness.get_by_label("Close").rect();
+        assert!(
+            min_rect.center().x < max_rect.center().x && max_rect.center().x < close_rect.center().x,
+            "window controls must be ordered Minimize < Maximize < Close; got min={min_rect:?}, max={max_rect:?}, close={close_rect:?}"
+        );
+        assert!(
+            close_rect.right() >= 1250.0,
+            "Close button should sit near right edge of 1280px window, got right={}",
+            close_rect.right()
+        );
     }
 }

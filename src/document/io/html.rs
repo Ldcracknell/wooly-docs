@@ -783,10 +783,8 @@ pub fn from_html(html: &str) -> Document {
                         fmt_stack.pop();
                     }
                 }
-                "code" if !in_pre => {
-                    if fmt_stack.len() > 1 {
-                        fmt_stack.pop();
-                    }
+                "code" if !in_pre && fmt_stack.len() > 1 => {
+                    fmt_stack.pop();
                 }
                 _ => {}
             },

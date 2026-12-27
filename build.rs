@@ -70,25 +70,13 @@ fn main() {
     )
     .expect("rasterize app icon");
 
+    // Shared suite chrome icons (`file`, `close`, `menu`, `panel_left`, `panel_right`,
+    // `plus`, `minus`, `undo`, `redo`, `trash`, `copy`, `arrow_up`, `arrow_down`,
+    // `eye`, `eye_off`) are provided directly by `wooly_ui::icons::CoreIcon`.
     let svg_dir = Path::new("assets/icons/svg");
     let icons: &[(&str, &str)] = &[
-        ("file", "files.svg"),
         ("file_text", "file-text.svg"),
-        ("close", "x.svg"),
-        ("menu", "menu.svg"),
-        ("panel_left", "panel-left.svg"),
-        ("panel_right", "panel-right.svg"),
-        ("plus", "plus.svg"),
-        ("minus", "minus.svg"),
-        ("undo", "undo-2.svg"),
-        ("redo", "redo-2.svg"),
-        ("trash", "trash-2.svg"),
-        ("copy", "copy.svg"),
         ("fit", "maximize-2.svg"),
-        ("arrow_up", "arrow-up.svg"),
-        ("arrow_down", "arrow-down.svg"),
-        ("eye", "eye.svg"),
-        ("eye_off", "eye-off.svg"),
         ("bold", "bold.svg"),
         ("italic", "italic.svg"),
         ("underline", "underline.svg"),

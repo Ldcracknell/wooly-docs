@@ -162,7 +162,7 @@ pub enum ListKind {
 }
 
 /// Inline character formatting applied to a [`Run`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TextFormat {
     pub font_family: Option<String>,
@@ -177,25 +177,6 @@ pub struct TextFormat {
     pub color: Option<Rgba>,
     pub highlight: Option<Rgba>,
     pub link: Option<String>,
-}
-
-impl Default for TextFormat {
-    fn default() -> Self {
-        Self {
-            font_family: None,
-            font_size: None,
-            bold: false,
-            italic: false,
-            underline: false,
-            strikethrough: false,
-            code: false,
-            superscript: false,
-            subscript: false,
-            color: None,
-            highlight: None,
-            link: None,
-        }
-    }
 }
 
 impl TextFormat {

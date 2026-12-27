@@ -75,7 +75,7 @@ const HIGHLIGHT_SWATCHES: [(Rgba, &str); 8] = [
     ([0xe4, 0xe4, 0xe7, 0xff], "Stone"),
 ];
 
-/// Render the right Inspector panel (`Style` | `Page`) in Darkline style.
+/// Render the right Inspector panel (`Style` | `Page`).
 pub fn show_inspector_panel(
     ui: &mut Ui,
     panel: &mut InspectorPanelState,
@@ -282,7 +282,7 @@ fn show_style_tab(
                     let mut drag_sz = effective_size;
                     ui.horizontal(|ui| {
                         let slider_w = (ui.available_width() - 62.0).max(52.0);
-                        if widgets::darkline_slider(ui, theme, &mut slider_sz, 8, 48, slider_w)
+                        if widgets::slider(ui, theme, &mut slider_sz, 8, 48, slider_w)
                             .changed()
                         {
                             action = InspectorAction::ApplyFormat(FormatOp::SetFontSize(Some(
@@ -465,7 +465,7 @@ fn show_style_tab(
                     });
                     let mut ls_steps = ((cur_line_spacing * 20.0).round() as i32).clamp(20, 50);
                     let slider_w = ui.available_width();
-                    if widgets::darkline_slider(ui, theme, &mut ls_steps, 20, 50, slider_w)
+                    if widgets::slider(ui, theme, &mut ls_steps, 20, 50, slider_w)
                         .changed()
                     {
                         action = InspectorAction::SetLineSpacing(ls_steps as f32 / 20.0);
@@ -662,6 +662,7 @@ fn show_table_card(
     action
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_image_card(
     ui: &mut Ui,
     atlas: &mut IconAtlas,
@@ -711,7 +712,7 @@ fn show_image_card(
                 });
             });
             let slider_w = ui.available_width();
-            if widgets::darkline_slider(ui, theme, &mut pct, 15, 100, slider_w).changed() {
+            if widgets::slider(ui, theme, &mut pct, 15, 100, slider_w).changed() {
                 action = InspectorAction::ImageWidthChanged {
                     block_idx,
                     width: pct as f32 / 100.0,
@@ -867,7 +868,7 @@ fn show_page_tab(ui: &mut Ui, state: &mut AppState, theme: &ThemeColors) -> Insp
                             });
                         });
                         let slider_w = ui.available_width();
-                        if widgets::darkline_slider(ui, theme, &mut width_pt, 440, 1000, slider_w)
+                        if widgets::slider(ui, theme, &mut width_pt, 440, 1000, slider_w)
                             .changed()
                         {
                             draft.pageless_width = width_pt as f32;
@@ -984,32 +985,30 @@ fn show_page_tab(ui: &mut Ui, state: &mut AppState, theme: &ThemeColors) -> Insp
                     ui.add_space(6.0);
 
                     ui.checkbox(&mut draft.show_header, "Show Header");
-                    if draft.show_header {
-                        if ui
+                    if draft.show_header
+                        && ui
                             .add(
                                 egui::TextEdit::singleline(&mut draft.header_text)
                                     .desired_width(f32::INFINITY)
                                     .hint_text("Header text…"),
                             )
                             .changed()
-                        {
-                            text_edited = true;
-                        }
+                    {
+                        text_edited = true;
                     }
 
                     ui.add_space(2.0);
                     ui.checkbox(&mut draft.show_footer, "Show Footer");
-                    if draft.show_footer {
-                        if ui
+                    if draft.show_footer
+                        && ui
                             .add(
                                 egui::TextEdit::singleline(&mut draft.footer_text)
                                     .desired_width(f32::INFINITY)
                                     .hint_text("Footer text…"),
                             )
                             .changed()
-                        {
-                            text_edited = true;
-                        }
+                    {
+                        text_edited = true;
                     }
 
                     ui.add_space(2.0);

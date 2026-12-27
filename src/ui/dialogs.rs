@@ -1,17 +1,52 @@
-//! Darkline modal dialogs: Templates, Page Setup, Export, Insert Table/Link, Add Note, Stats, Shortcuts, Unsaved Changes, Crash Recovery, About, Alert.
+//! Modal dialogs backed by `wooly_ui::modal`: standard Wooly suite flows
+//! (Unsaved changes, Crash recovery, Overwrite confirm, Updates, Shortcuts, About, Alert)
+//! plus Wooly Docs document dialogs (Templates, Page setup, Export, Insert table/link, Add note, Stats).
 
 use super::theme::ThemeColors;
-use super::widgets;
+use super::widgets::{self, action_button, toolbar_action_button, ButtonKind};
 use crate::assets_embed::BUILTIN_DOC_FONTS;
 use crate::document::io::ExportFormat;
 use crate::document::templates::DocTemplate;
 use crate::document::{PageOrientation, PageSetup, PageSize, PaperTheme, ViewMode};
 use crate::recovery::RecoveryEntry;
 use crate::state::AppState;
-use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Order, RichText, Sense,
-    Stroke, Ui, Vec2,
+use crate::updater::UpdateInfo;
+use egui::{Align, CornerRadius, FontId, Frame, Key, Layout, RichText, Sense, Stroke, Ui, Vec2};
+use std::path::PathBuf;
+use wooly_ui::modal::{
+    self, AboutInfo, ConfirmAction, CrashRecoveryAction, CrashRecoveryItem, ModalConfig,
+    ModalWindowResult, ShortcutGroup, UnsavedChangesAction, UnsavedChangesPrompt,
+    UpdateDialogAction, UpdateDialogSummary, UpdateDialogView,
 };
+
+/// State of the in-app self-updater modal.
+#[derive(Clone, Debug)]
+pub enum UpdateDialogState {
+    Checking,
+    UpToDate { current_version: String },
+    Available(UpdateInfo),
+    ManualAvailable {
+        version: String,
+        tag_name: String,
+        release_page_url: String,
+    },
+    Downloading { version: String },
+    Error(String),
+}
+
+/// Deferred write operation awaiting user confirmation to replace an existing file.
+#[derive(Clone, Debug)]
+pub enum PendingOverwrite {
+    Save {
+        tab_id: u64,
+        close_after: bool,
+        remaining: Vec<u64>,
+        quit_after: bool,
+    },
+    Export {
+        format: ExportFormat,
+    },
+}
 
 /// Active modal dialog state owned by the application.
 #[derive(Clone, Debug)]
@@ -43,6 +78,11 @@ pub enum ModalDialog {
     CrashRecovery {
         entries: Vec<RecoveryEntry>,
     },
+    OverwriteConfirm {
+        path: PathBuf,
+        pending: PendingOverwrite,
+    },
+    Update(UpdateDialogState),
     About,
     Alert {
         title: String,
@@ -84,197 +124,343 @@ pub enum DialogOutcome {
     UnsavedCancel,
     RecoverTabs(Vec<RecoveryEntry>),
     DiscardRecovery,
+    ConfirmOverwrite {
+        path: PathBuf,
+        pending: PendingOverwrite,
+    },
+    CancelOverwrite {
+        pending: PendingOverwrite,
+    },
+    DownloadUpdate(UpdateInfo),
+    OpenUrl(String),
 }
 
-/// Render the active modal dialog with Darkline backdrop dimming and centered rounded window.
+const SHORTCUT_GROUPS: &[ShortcutGroup<'_>] = &[
+    ShortcutGroup {
+        title: "File & tabs",
+        items: &[
+            ("New blank / from template", "Ctrl+N / Ctrl+Shift+N"),
+            ("Open document", "Ctrl+O"),
+            ("Save / Save As", "Ctrl+S / Ctrl+Shift+S"),
+            ("Export… / Export PDF", "Ctrl+E / Ctrl+P"),
+            ("Close / Reopen tab", "Ctrl+W / Ctrl+Shift+T"),
+            ("Next / Previous tab", "Ctrl+Tab / Ctrl+Shift+Tab"),
+            ("Quit", "Ctrl+Q"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Editing & search",
+        items: &[
+            ("Undo / Redo", "Ctrl+Z / Ctrl+Shift+Z, Ctrl+Y"),
+            ("Cut / Copy / Paste", "Ctrl+X / Ctrl+C / Ctrl+V"),
+            ("Paste plain text", "Ctrl+Shift+V"),
+            ("Select all", "Ctrl+A"),
+            ("Find / Find & Replace", "Ctrl+F / Ctrl+H"),
+            ("Next / Previous match", "F3 / Shift+F3"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Formatting",
+        items: &[
+            ("Bold / Italic / Underline", "Ctrl+B / Ctrl+I / Ctrl+U"),
+            ("Strikethrough / Inline code", "Ctrl+Shift+X / Ctrl+`"),
+            ("Insert link / Clear formatting", "Ctrl+K / Ctrl+\\"),
+            ("Normal / Headings 1–4", "Ctrl+Alt+0..4"),
+            ("Indent / Outdent", "Ctrl+] / Ctrl+["),
+            ("Insert page break", "Ctrl+Enter"),
+        ],
+    },
+    ShortcutGroup {
+        title: "View & navigation",
+        items: &[
+            ("Zen mode (hide/restore sidebars)", "Tab"),
+            ("Focus mode (hide all chrome)", "F11 / Esc"),
+            ("Zoom in / out", "Ctrl+= / Ctrl+- / Ctrl+Scroll"),
+            ("Zoom 100% / Fit to width", "Ctrl+1 / Ctrl+0"),
+            ("Outline sidebar", "Ctrl+Shift+O"),
+            ("Inspector panel", "Ctrl+Shift+I"),
+            ("Word count & statistics", "Ctrl+Shift+C"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Markdown live triggers",
+        items: &[
+            ("Headings 1–4", "# .. #### + Space"),
+            ("Bullet / Numbered list", "- or 1. + Space"),
+            ("Checklist item", "[] or [x] + Space"),
+            ("Quote / Code block", "> + Space / ``` + Enter"),
+            ("Horizontal rule", "--- + Space or Enter"),
+        ],
+    },
+];
+
+const ABOUT_INFO: AboutInfo<'_> = AboutInfo {
+    app_name: "Wooly Docs",
+    version: env!("CARGO_PKG_VERSION"),
+    tagline: "Native rich-text document editor in the Wooly Suite.",
+    description: "Fast, distraction-free writing with paginated and pageless layouts, embedded tables and images, live outline and statistics, and native export to .wdoc, Markdown, Word (.docx), HTML, and PDF.",
+    details: &[
+        ("Engine", "Rust · egui · wgpu"),
+        ("Formats", ".wdoc · .md · .docx · .html · .pdf · .txt"),
+    ],
+};
+
+fn modal_config(modal: &ModalDialog) -> ModalConfig<'static> {
+    match modal {
+        ModalDialog::NewFromTemplate { .. } => ModalConfig::blocking("New from template", 460.0),
+        ModalDialog::PageSetup { .. } => ModalConfig::blocking("Page setup", 440.0),
+        ModalDialog::Export { .. } => ModalConfig::blocking("Export document", 460.0),
+        ModalDialog::InsertTable { .. } => ModalConfig::blocking("Insert table", 340.0),
+        ModalDialog::InsertLink { .. } => ModalConfig::blocking("Insert link", 400.0),
+        ModalDialog::AddComment { .. } => ModalConfig::blocking("Add note", 400.0),
+        ModalDialog::DocStats => ModalConfig::blocking("Document statistics", 380.0),
+        ModalDialog::Shortcuts => ModalConfig::blocking("Keyboard shortcuts", modal::WIDTH_SHORTCUTS),
+        ModalDialog::UnsavedChanges { .. } => {
+            ModalConfig::blocking("Unsaved changes", modal::WIDTH_UNSAVED_CHANGES)
+                .track_just_opened(false)
+        }
+        ModalDialog::CrashRecovery { .. } => {
+            ModalConfig::blocking("Crash recovery", modal::WIDTH_CRASH_RECOVERY)
+                .blocks_escape(true)
+                .track_just_opened(false)
+        }
+        ModalDialog::OverwriteConfirm { .. } => {
+            ModalConfig::blocking("Replace file", modal::WIDTH_OVERWRITE_CONFIRM)
+                .track_just_opened(false)
+        }
+        ModalDialog::Update(update_state) => {
+            let blocks_escape = matches!(
+                update_state,
+                UpdateDialogState::Checking | UpdateDialogState::Downloading { .. }
+            );
+            ModalConfig::blocking("Updates", modal::WIDTH_UPDATE).blocks_escape(blocks_escape)
+        }
+        ModalDialog::About => ModalConfig::blocking("About", modal::WIDTH_ABOUT),
+        ModalDialog::Alert { .. } => ModalConfig::blocking("Alert", modal::WIDTH_ALERT),
+    }
+}
+
+/// Render the active modal dialog via [`wooly_ui::modal::show_modal_window`].
 pub fn show_modal_dialog(
     ctx: &egui::Context,
     modal: &mut ModalDialog,
     state: &mut AppState,
     theme: &ThemeColors,
 ) -> DialogOutcome {
-    // Semi-transparent Darkline backdrop dimmer blocking interaction with the editor beneath.
-    let screen = ctx.content_rect();
-    egui::Area::new(Id::unique("wooly_modal_backdrop"))
-        .order(Order::Middle)
-        .fixed_pos(screen.min)
-        .interactable(true)
-        .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(120));
-        });
-
-    let escape_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
-    let enter_pressed =
-        ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift && !i.modifiers.command);
-    let cmd_enter_pressed = ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.command);
-
-    let (win_id, width) = match modal {
-        ModalDialog::NewFromTemplate { .. } => ("modal_new_template", 460.0),
-        ModalDialog::PageSetup { .. } => ("modal_page_setup", 440.0),
-        ModalDialog::Export { .. } => ("modal_export", 460.0),
-        ModalDialog::InsertTable { .. } => ("modal_insert_table", 340.0),
-        ModalDialog::InsertLink { .. } => ("modal_insert_link", 400.0),
-        ModalDialog::AddComment { .. } => ("modal_add_comment", 400.0),
-        ModalDialog::DocStats => ("modal_doc_stats", 380.0),
-        ModalDialog::Shortcuts => ("modal_shortcuts", 520.0),
-        ModalDialog::UnsavedChanges { .. } => ("modal_unsaved_changes", 420.0),
-        ModalDialog::CrashRecovery { .. } => ("modal_crash_recovery", 440.0),
-        ModalDialog::About => ("modal_about", 360.0),
-        ModalDialog::Alert { .. } => ("modal_alert", 380.0),
-    };
-
-    let mut outcome = DialogOutcome::None;
-    let frame = Frame::new()
-        .fill(theme.bg_surface)
-        .stroke(Stroke::new(1.0, theme.border_strong))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(16));
-
-    egui::Window::new("")
-        .id(Id::unique(win_id))
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .order(Order::Foreground)
-        .frame(frame)
-        .show(ctx, |ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.y = 8.0;
-
-            outcome = match modal {
-                ModalDialog::NewFromTemplate { selected } => {
-                    show_new_from_template(ui, selected, theme, escape_pressed, enter_pressed)
-                }
-                ModalDialog::PageSetup { draft } => {
-                    let confirm_enter =
-                        cmd_enter_pressed || (enter_pressed && !ctx.egui_wants_keyboard_input());
-                    show_page_setup(ui, draft, theme, escape_pressed, confirm_enter)
-                }
-                ModalDialog::Export { format } => {
-                    show_export(ui, format, theme, escape_pressed, enter_pressed)
-                }
-                ModalDialog::InsertTable {
-                    rows,
-                    cols,
-                    header_row,
-                } => {
-                    let confirm_enter =
-                        cmd_enter_pressed || (enter_pressed && !ctx.egui_wants_keyboard_input());
-                    show_insert_table(
-                        ui,
-                        rows,
-                        cols,
-                        header_row,
-                        theme,
-                        escape_pressed,
-                        confirm_enter,
-                    )
-                }
-                ModalDialog::InsertLink {
-                    text,
-                    url,
-                    focus_requested,
-                } => show_insert_link(
+    let config = modal_config(modal);
+    match modal::show_modal_window(ctx, theme, config, |ui, just_opened| {
+        match modal {
+            ModalDialog::NewFromTemplate { selected } => {
+                show_new_from_template(ui, ctx, selected, theme, just_opened)
+            }
+            ModalDialog::PageSetup { draft } => {
+                show_page_setup(ui, ctx, draft, theme, just_opened)
+            }
+            ModalDialog::Export { format } => show_export(ui, ctx, format, theme, just_opened),
+            ModalDialog::InsertTable {
+                rows,
+                cols,
+                header_row,
+            } => show_insert_table(ui, ctx, rows, cols, header_row, theme, just_opened),
+            ModalDialog::InsertLink {
+                text,
+                url,
+                focus_requested,
+            } => show_insert_link(ui, ctx, text, url, focus_requested, theme, just_opened),
+            ModalDialog::AddComment {
+                quote,
+                text,
+                focus_requested,
+            } => show_add_comment(ui, ctx, quote, text, focus_requested, theme, just_opened),
+            ModalDialog::DocStats => show_doc_stats(ui, ctx, state, theme, just_opened),
+            ModalDialog::Shortcuts => {
+                if modal::show_shortcuts_dialog_body(
                     ui,
-                    text,
-                    url,
-                    focus_requested,
                     theme,
-                    escape_pressed,
-                    enter_pressed,
-                ),
-                ModalDialog::AddComment {
-                    quote,
-                    text,
-                    focus_requested,
-                } => show_add_comment(
-                    ui,
-                    quote,
-                    text,
-                    focus_requested,
-                    theme,
-                    escape_pressed,
-                    cmd_enter_pressed,
-                ),
-                ModalDialog::DocStats => {
-                    show_doc_stats(ui, state, theme, escape_pressed, enter_pressed)
+                    "Keyboard shortcuts",
+                    SHORTCUT_GROUPS,
+                    just_opened,
+                ) {
+                    DialogOutcome::Close
+                } else {
+                    DialogOutcome::None
                 }
-                ModalDialog::Shortcuts => show_shortcuts(ui, theme, escape_pressed, enter_pressed),
-                ModalDialog::UnsavedChanges {
-                    tab_queue,
-                    quit_after,
-                } => show_unsaved_changes(ui, state, tab_queue, *quit_after, theme, escape_pressed),
-                ModalDialog::CrashRecovery { entries } => {
-                    show_crash_recovery(ui, entries, theme, escape_pressed)
+            }
+            ModalDialog::UnsavedChanges {
+                tab_queue,
+                quit_after,
+            } => show_unsaved_changes(ui, state, tab_queue, *quit_after, theme),
+            ModalDialog::CrashRecovery { entries } => show_crash_recovery(ui, entries, theme),
+            ModalDialog::OverwriteConfirm { path, pending } => {
+                match modal::show_overwrite_confirm_body(ui, theme, path) {
+                    Some(ConfirmAction::Confirm) => DialogOutcome::ConfirmOverwrite {
+                        path: path.clone(),
+                        pending: pending.clone(),
+                    },
+                    Some(ConfirmAction::Cancel) => DialogOutcome::CancelOverwrite {
+                        pending: pending.clone(),
+                    },
+                    None => DialogOutcome::None,
                 }
-                ModalDialog::About => show_about(ui, theme, escape_pressed, enter_pressed),
-                ModalDialog::Alert { title, message } => {
-                    show_alert(ui, title, message, theme, escape_pressed, enter_pressed)
+            }
+            ModalDialog::Update(update_state) => {
+                show_update_dialog(ui, update_state, theme, just_opened)
+            }
+            ModalDialog::About => {
+                if modal::show_about_body(ui, theme, &ABOUT_INFO, just_opened) {
+                    DialogOutcome::Close
+                } else {
+                    DialogOutcome::None
                 }
-            };
-        });
-
-    outcome
-}
-
-fn modal_header(ui: &mut Ui, theme: &ThemeColors, title: &str, subtitle: Option<&str>) {
-    ui.label(
-        RichText::new(title)
-            .size(15.0)
-            .strong()
-            .color(theme.text_primary),
-    );
-    if let Some(sub) = subtitle {
-        ui.label(RichText::new(sub).size(12.0).color(theme.text_secondary));
+            }
+            ModalDialog::Alert { title, message } => {
+                if modal::show_alert_body(ui, theme, title, message, just_opened) {
+                    DialogOutcome::Close
+                } else {
+                    DialogOutcome::None
+                }
+            }
+        }
+    }) {
+        ModalWindowResult::Escaped => match modal {
+            ModalDialog::UnsavedChanges { .. } => DialogOutcome::UnsavedCancel,
+            ModalDialog::OverwriteConfirm { pending, .. } => DialogOutcome::CancelOverwrite {
+                pending: pending.clone(),
+            },
+            _ => DialogOutcome::Close,
+        },
+        ModalWindowResult::Body(outcome) => {
+            if !matches!(outcome, DialogOutcome::None | DialogOutcome::OpenUrl(_)) {
+                modal::reset_modal_open_state(ctx, config.id);
+            }
+            outcome
+        }
     }
-    ui.add_space(2.0);
-    let (line_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().hline(
-        line_rect.x_range(),
-        line_rect.center().y,
-        Stroke::new(1.0, theme.border_subtle),
-    );
-    ui.add_space(4.0);
 }
 
-fn modal_footer_divider(ui: &mut Ui, theme: &ThemeColors) {
-    ui.add_space(4.0);
-    let (line_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().hline(
-        line_rect.x_range(),
-        line_rect.center().y,
-        Stroke::new(1.0, theme.border_subtle),
-    );
-    ui.add_space(4.0);
+fn show_unsaved_changes(
+    ui: &mut Ui,
+    state: &AppState,
+    tab_queue: &[u64],
+    quit_after: bool,
+    theme: &ThemeColors,
+) -> DialogOutcome {
+    let Some(&tab_id) = tab_queue.first() else {
+        return DialogOutcome::Close;
+    };
+    let name = state.tab_display_name(tab_id);
+    let remaining = tab_queue[1..].to_vec();
+    let prompt = UnsavedChangesPrompt {
+        doc_name: &name,
+        remaining_count: tab_queue.len(),
+        quit_after,
+    };
+    match modal::show_unsaved_changes_body(ui, theme, &prompt) {
+        Some(UnsavedChangesAction::Save) => DialogOutcome::UnsavedSave {
+            tab_id,
+            remaining,
+            quit_after,
+        },
+        Some(UnsavedChangesAction::DontSave) => DialogOutcome::UnsavedDiscard {
+            tab_id,
+            remaining,
+            quit_after,
+        },
+        Some(UnsavedChangesAction::Cancel) => DialogOutcome::UnsavedCancel,
+        None => DialogOutcome::None,
+    }
+}
+
+fn show_crash_recovery(
+    ui: &mut Ui,
+    entries: &[RecoveryEntry],
+    theme: &ThemeColors,
+) -> DialogOutcome {
+    let items: Vec<CrashRecoveryItem<'_>> = entries
+        .iter()
+        .map(|entry| CrashRecoveryItem {
+            title: entry.title.as_str(),
+            path: entry.original_path.as_deref(),
+        })
+        .collect();
+    match modal::show_crash_recovery_body(ui, theme, "Wooly Docs", &items) {
+        Some(CrashRecoveryAction::RecoverTabs) => DialogOutcome::RecoverTabs(entries.to_vec()),
+        Some(CrashRecoveryAction::DiscardAll) => DialogOutcome::DiscardRecovery,
+        None => DialogOutcome::None,
+    }
+}
+
+fn show_update_dialog(
+    ui: &mut Ui,
+    update_state: &UpdateDialogState,
+    theme: &ThemeColors,
+    just_opened: bool,
+) -> DialogOutcome {
+    let version_buf: String;
+    let view = match update_state {
+        UpdateDialogState::Checking => UpdateDialogView::Checking,
+        UpdateDialogState::UpToDate { current_version } => {
+            UpdateDialogView::UpToDate { current_version }
+        }
+        UpdateDialogState::Available(info) => {
+            version_buf = info.version.to_string();
+            UpdateDialogView::Available(UpdateDialogSummary {
+                version: &version_buf,
+                tag_name: &info.tag_name,
+                release_page_url: &info.release_page_url,
+            })
+        }
+        UpdateDialogState::ManualAvailable {
+            version,
+            tag_name,
+            release_page_url,
+        } => UpdateDialogView::ManualAvailable(UpdateDialogSummary {
+            version,
+            tag_name,
+            release_page_url,
+        }),
+        UpdateDialogState::Downloading { version } => UpdateDialogView::Downloading { version },
+        UpdateDialogState::Error(msg) => UpdateDialogView::Error(msg),
+    };
+    match modal::show_update_dialog_body(ui, theme, view, just_opened) {
+        Some(UpdateDialogAction::DownloadAndInstall) => {
+            if let UpdateDialogState::Available(info) = update_state {
+                DialogOutcome::DownloadUpdate(info.clone())
+            } else {
+                DialogOutcome::None
+            }
+        }
+        Some(UpdateDialogAction::ViewRelease) => match update_state {
+            UpdateDialogState::Available(info) => {
+                DialogOutcome::OpenUrl(info.release_page_url.clone())
+            }
+            UpdateDialogState::ManualAvailable {
+                release_page_url, ..
+            } => DialogOutcome::OpenUrl(release_page_url.clone()),
+            _ => DialogOutcome::None,
+        },
+        Some(UpdateDialogAction::Close) => DialogOutcome::Close,
+        None => DialogOutcome::None,
+    }
 }
 
 fn show_new_from_template(
     ui: &mut Ui,
+    ctx: &egui::Context,
     selected: &mut usize,
     theme: &ThemeColors,
-    escape_pressed: bool,
-    enter_pressed: bool,
+    just_opened: bool,
 ) -> DialogOutcome {
-    modal_header(
-        ui,
-        theme,
-        "New from Template",
-        Some("Choose a starter layout for your new document."),
-    );
+    modal::heading(ui, theme, "New from template");
+    modal::body_label(ui, theme, "Choose a starter layout for your new document.");
+    ui.add_space(8.0);
 
     if *selected >= DocTemplate::ALL.len() {
         *selected = 0;
     }
 
-    let (up_pressed, down_pressed) = ui.input(|i| {
-        (
-            i.key_pressed(Key::ArrowUp),
-            i.key_pressed(Key::ArrowDown),
-        )
-    });
+    let (up_pressed, down_pressed) =
+        ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
     let nav_moved = up_pressed || down_pressed;
     let count = DocTemplate::ALL.len();
     if count > 0 {
@@ -309,14 +495,17 @@ fn show_new_from_template(
             }
         });
 
-    modal_footer_divider(ui, theme);
+    ui.add_space(12.0);
 
     let mut outcome = DialogOutcome::None;
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if widgets::compact_action_button(ui, theme, "Create", true) || confirmed || enter_pressed {
+    let enter = confirmed || modal::enter_pressed(ctx, just_opened);
+    modal::right_aligned_row(ui, |ui| {
+        if action_button(ui, theme, "Create", ButtonKind::Primary) || enter {
             outcome = DialogOutcome::CreateFromTemplate(DocTemplate::ALL[*selected]);
         }
-        if widgets::compact_action_button(ui, theme, "Cancel", false) || escape_pressed {
+        if matches!(outcome, DialogOutcome::None)
+            && action_button(ui, theme, "Cancel", ButtonKind::Secondary)
+        {
             outcome = DialogOutcome::Close;
         }
     });
@@ -326,17 +515,18 @@ fn show_new_from_template(
 
 fn show_page_setup(
     ui: &mut Ui,
+    ctx: &egui::Context,
     draft: &mut PageSetup,
     theme: &ThemeColors,
-    escape_pressed: bool,
-    cmd_enter_pressed: bool,
+    just_opened: bool,
 ) -> DialogOutcome {
-    modal_header(
+    modal::heading(ui, theme, "Page setup");
+    modal::body_label(
         ui,
         theme,
-        "Page Setup",
-        Some("Configure paper size, margins, appearance, and typography defaults."),
+        "Configure paper size, margins, appearance, and typography defaults.",
     );
+    ui.add_space(8.0);
 
     egui::ScrollArea::vertical()
         .id_salt("modal_page_setup_scroll")
@@ -430,7 +620,7 @@ fn show_page_setup(
                             });
                         });
                         let sw = ui.available_width();
-                        if widgets::darkline_slider(ui, theme, &mut w, 440, 1000, sw).changed() {
+                        if widgets::slider(ui, theme, &mut w, 440, 1000, sw).changed() {
                             draft.pageless_width = w as f32;
                         }
                     }
@@ -466,19 +656,19 @@ fn show_page_setup(
                     ui.add_space(6.0);
 
                     ui.horizontal(|ui| {
-                        if widgets::compact_action_button(ui, theme, "Normal (1\")", false) {
+                        if toolbar_action_button(ui, theme, "Normal (1\")", false) {
                             draft.margin_top = 72.0;
                             draft.margin_bottom = 72.0;
                             draft.margin_left = 72.0;
                             draft.margin_right = 72.0;
                         }
-                        if widgets::compact_action_button(ui, theme, "Narrow (0.5\")", false) {
+                        if toolbar_action_button(ui, theme, "Narrow (0.5\")", false) {
                             draft.margin_top = 36.0;
                             draft.margin_bottom = 36.0;
                             draft.margin_left = 36.0;
                             draft.margin_right = 36.0;
                         }
-                        if widgets::compact_action_button(ui, theme, "Wide (1.5\")", false) {
+                        if toolbar_action_button(ui, theme, "Wide (1.5\")", false) {
                             draft.margin_top = 108.0;
                             draft.margin_bottom = 108.0;
                             draft.margin_left = 108.0;
@@ -602,18 +792,24 @@ fn show_page_setup(
                 });
         });
 
-    modal_footer_divider(ui, theme);
+    ui.add_space(12.0);
+
+    let cmd_enter =
+        !just_opened && ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.command);
+    let confirm_enter = cmd_enter || modal::enter_pressed(ctx, just_opened);
 
     let mut outcome = DialogOutcome::None;
     ui.horizontal(|ui| {
-        if widgets::compact_action_button(ui, theme, "Reset", false) {
+        if action_button(ui, theme, "Reset", ButtonKind::Secondary) {
             *draft = PageSetup::default();
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::compact_action_button(ui, theme, "Apply", true) || cmd_enter_pressed {
+            if action_button(ui, theme, "Apply", ButtonKind::Primary) || confirm_enter {
                 outcome = DialogOutcome::ApplyPageSetup(draft.clone());
             }
-            if widgets::compact_action_button(ui, theme, "Cancel", false) || escape_pressed {
+            if matches!(outcome, DialogOutcome::None)
+                && action_button(ui, theme, "Cancel", ButtonKind::Secondary)
+            {
                 outcome = DialogOutcome::Close;
             }
         });
@@ -624,24 +820,17 @@ fn show_page_setup(
 
 fn show_export(
     ui: &mut Ui,
+    ctx: &egui::Context,
     format: &mut ExportFormat,
     theme: &ThemeColors,
-    escape_pressed: bool,
-    enter_pressed: bool,
+    just_opened: bool,
 ) -> DialogOutcome {
-    modal_header(
-        ui,
-        theme,
-        "Export Document",
-        Some("Choose an export format for your document."),
-    );
+    modal::heading(ui, theme, "Export document");
+    modal::body_label(ui, theme, "Choose an export format for your document.");
+    ui.add_space(8.0);
 
-    let (up_pressed, down_pressed) = ui.input(|i| {
-        (
-            i.key_pressed(Key::ArrowUp),
-            i.key_pressed(Key::ArrowDown),
-        )
-    });
+    let (up_pressed, down_pressed) =
+        ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
     let nav_moved = up_pressed || down_pressed;
     let all = ExportFormat::ALL;
     if !all.is_empty() && nav_moved {
@@ -686,15 +875,17 @@ fn show_export(
             }
         });
 
-    modal_footer_divider(ui, theme);
+    ui.add_space(12.0);
 
     let mut outcome = DialogOutcome::None;
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if widgets::compact_action_button(ui, theme, "Export…", true) || confirmed || enter_pressed
-        {
+    let enter = confirmed || modal::enter_pressed(ctx, just_opened);
+    modal::right_aligned_row(ui, |ui| {
+        if action_button(ui, theme, "Export…", ButtonKind::Primary) || enter {
             outcome = DialogOutcome::ConfirmExport(*format);
         }
-        if widgets::compact_action_button(ui, theme, "Cancel", false) || escape_pressed {
+        if matches!(outcome, DialogOutcome::None)
+            && action_button(ui, theme, "Cancel", ButtonKind::Secondary)
+        {
             outcome = DialogOutcome::Close;
         }
     });
@@ -704,19 +895,16 @@ fn show_export(
 
 fn show_insert_table(
     ui: &mut Ui,
+    ctx: &egui::Context,
     rows: &mut i32,
     cols: &mut i32,
     header_row: &mut bool,
     theme: &ThemeColors,
-    escape_pressed: bool,
-    enter_pressed: bool,
+    just_opened: bool,
 ) -> DialogOutcome {
-    modal_header(
-        ui,
-        theme,
-        "Insert Table",
-        Some("Configure table dimensions and header styling."),
-    );
+    modal::heading(ui, theme, "Insert table");
+    modal::body_label(ui, theme, "Configure table dimensions and header styling.");
+    ui.add_space(8.0);
 
     *rows = (*rows).clamp(1, 30);
     *cols = (*cols).clamp(1, 12);
@@ -733,7 +921,7 @@ fn show_insert_table(
                 });
             });
             let sw = ui.available_width();
-            widgets::darkline_slider(ui, theme, rows, 1, 20, sw);
+            widgets::slider(ui, theme, rows, 1, 20, sw);
 
             ui.add_space(6.0);
 
@@ -747,7 +935,7 @@ fn show_insert_table(
                     ui.add(egui::DragValue::new(cols).range(1..=12).speed(0.2));
                 });
             });
-            widgets::darkline_slider(ui, theme, cols, 1, 12, sw);
+            widgets::slider(ui, theme, cols, 1, 12, sw);
 
             ui.add_space(6.0);
             ui.checkbox(header_row, "Include styled header row");
@@ -783,18 +971,24 @@ fn show_insert_table(
             }
         });
 
-    modal_footer_divider(ui, theme);
+    ui.add_space(12.0);
+
+    let cmd_enter =
+        !just_opened && ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.command);
+    let confirm_enter = cmd_enter || modal::enter_pressed(ctx, just_opened);
 
     let mut outcome = DialogOutcome::None;
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if widgets::compact_action_button(ui, theme, "Insert", true) || enter_pressed {
+    modal::right_aligned_row(ui, |ui| {
+        if action_button(ui, theme, "Insert", ButtonKind::Primary) || confirm_enter {
             outcome = DialogOutcome::ConfirmInsertTable {
                 rows: (*rows).clamp(1, 30) as usize,
                 cols: (*cols).clamp(1, 12) as usize,
                 header_row: *header_row,
             };
         }
-        if widgets::compact_action_button(ui, theme, "Cancel", false) || escape_pressed {
+        if matches!(outcome, DialogOutcome::None)
+            && action_button(ui, theme, "Cancel", ButtonKind::Secondary)
+        {
             outcome = DialogOutcome::Close;
         }
     });
@@ -804,19 +998,16 @@ fn show_insert_table(
 
 fn show_insert_link(
     ui: &mut Ui,
+    ctx: &egui::Context,
     text: &mut String,
     url: &mut String,
     focus_requested: &mut bool,
     theme: &ThemeColors,
-    escape_pressed: bool,
-    enter_pressed: bool,
+    just_opened: bool,
 ) -> DialogOutcome {
-    modal_header(
-        ui,
-        theme,
-        "Insert Link",
-        Some("Add a clickable hyperlink to your document."),
-    );
+    modal::heading(ui, theme, "Insert link");
+    modal::body_label(ui, theme, "Add a clickable hyperlink to your document.");
+    ui.add_space(8.0);
 
     ui.label(
         RichText::new("Link Text")
@@ -846,12 +1037,18 @@ fn show_insert_link(
         *focus_requested = false;
     }
 
-    modal_footer_divider(ui, theme);
+    ui.add_space(12.0);
 
     let can_confirm = !url.trim().is_empty();
+    let submitted_from_input = !just_opened
+        && (text_resp.lost_focus() || url_resp.lost_focus())
+        && ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift && !i.modifiers.command);
+    let enter_confirm =
+        can_confirm && (submitted_from_input || modal::enter_pressed(ctx, just_opened));
+
     let mut outcome = DialogOutcome::None;
     ui.horizontal(|ui| {
-        if !url.is_empty() && widgets::compact_action_button(ui, theme, "Remove Link", false) {
+        if !url.is_empty() && action_button(ui, theme, "Remove Link", ButtonKind::Secondary) {
             outcome = DialogOutcome::ConfirmInsertLink {
                 text: text.clone(),
                 url: String::new(),
@@ -859,9 +1056,7 @@ fn show_insert_link(
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_enabled_ui(can_confirm, |ui| {
-                if widgets::compact_action_button(ui, theme, "Insert Link", true)
-                    || (enter_pressed && can_confirm)
-                {
+                if action_button(ui, theme, "Insert Link", ButtonKind::Primary) || enter_confirm {
                     let trimmed_url = url.trim().to_string();
                     let display = if text.trim().is_empty() {
                         trimmed_url.clone()
@@ -874,7 +1069,9 @@ fn show_insert_link(
                     };
                 }
             });
-            if widgets::compact_action_button(ui, theme, "Cancel", false) || escape_pressed {
+            if matches!(outcome, DialogOutcome::None)
+                && action_button(ui, theme, "Cancel", ButtonKind::Secondary)
+            {
                 outcome = DialogOutcome::Close;
             }
         });
@@ -885,19 +1082,20 @@ fn show_insert_link(
 
 fn show_add_comment(
     ui: &mut Ui,
-    quote: &mut String,
+    ctx: &egui::Context,
+    quote: &str,
     text: &mut String,
     focus_requested: &mut bool,
     theme: &ThemeColors,
-    escape_pressed: bool,
-    cmd_enter_pressed: bool,
+    just_opened: bool,
 ) -> DialogOutcome {
-    modal_header(
+    modal::heading(ui, theme, "Add note");
+    modal::body_label(
         ui,
         theme,
-        "Add Note",
-        Some("Attach a note anchored to the current selection or paragraph."),
+        "Attach a note anchored to the current selection or paragraph.",
     );
+    ui.add_space(8.0);
 
     let trimmed_quote = quote.trim();
     if !trimmed_quote.is_empty() {
@@ -936,20 +1134,19 @@ fn show_add_comment(
         *focus_requested = false;
     }
 
-    modal_footer_divider(ui, theme);
+    ui.add_space(12.0);
 
     let can_confirm = !text.trim().is_empty();
+    let cmd_enter =
+        !just_opened && ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.command);
+
     let mut outcome = DialogOutcome::None;
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Ctrl+Enter to save")
-                .size(11.0)
-                .color(theme.text_muted),
-        );
+        modal::muted_label(ui, theme, "Ctrl+Enter to save");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_enabled_ui(can_confirm, |ui| {
-                if widgets::compact_action_button(ui, theme, "Add Note", true)
-                    || (cmd_enter_pressed && can_confirm)
+                if action_button(ui, theme, "Add Note", ButtonKind::Primary)
+                    || (cmd_enter && can_confirm)
                 {
                     outcome = DialogOutcome::ConfirmAddComment {
                         quote: quote.trim().to_string(),
@@ -957,7 +1154,9 @@ fn show_add_comment(
                     };
                 }
             });
-            if widgets::compact_action_button(ui, theme, "Cancel", false) || escape_pressed {
+            if matches!(outcome, DialogOutcome::None)
+                && action_button(ui, theme, "Cancel", ButtonKind::Secondary)
+            {
                 outcome = DialogOutcome::Close;
             }
         });
@@ -968,10 +1167,10 @@ fn show_add_comment(
 
 fn show_doc_stats(
     ui: &mut Ui,
+    ctx: &egui::Context,
     state: &mut AppState,
     theme: &ThemeColors,
-    escape_pressed: bool,
-    enter_pressed: bool,
+    just_opened: bool,
 ) -> DialogOutcome {
     let tab_id = state.active_tab().id;
     let display_name = state.tab_display_name(tab_id);
@@ -980,7 +1179,9 @@ fn show_doc_stats(
     let pages = tab.cached_page_count;
     let word_goal = tab.doc.word_goal;
 
-    modal_header(ui, theme, "Document Statistics", Some(&display_name));
+    modal::heading(ui, theme, "Document statistics");
+    modal::muted_label(ui, theme, display_name);
+    ui.add_space(8.0);
 
     widgets::hairline_frame(theme)
         .inner_margin(egui::Margin::same(10))
@@ -1007,6 +1208,8 @@ fn show_doc_stats(
             modal_stat_row(ui, theme, "Tables", &format_count(stats.tables));
             modal_stat_row(ui, theme, "Images", &format_count(stats.images));
         });
+
+    ui.add_space(6.0);
 
     widgets::hairline_frame(theme)
         .inner_margin(egui::Margin::same(10))
@@ -1042,350 +1245,12 @@ fn show_doc_stats(
             }
         });
 
-    modal_footer_divider(ui, theme);
+    ui.add_space(12.0);
 
     let mut outcome = DialogOutcome::None;
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if widgets::compact_action_button(ui, theme, "Close", true)
-            || escape_pressed
-            || enter_pressed
-        {
-            outcome = DialogOutcome::Close;
-        }
-    });
-    outcome
-}
-
-fn show_shortcuts(
-    ui: &mut Ui,
-    theme: &ThemeColors,
-    escape_pressed: bool,
-    enter_pressed: bool,
-) -> DialogOutcome {
-    modal_header(
-        ui,
-        theme,
-        "Keyboard Shortcuts",
-        Some("Quick reference for editing, formatting, and Markdown triggers."),
-    );
-
-    const GROUPS: &[(&str, &[(&str, &str)])] = &[
-        (
-            "FILE & TABS",
-            &[
-                ("New blank / from template", "Ctrl+N / Ctrl+Shift+N"),
-                ("Open document", "Ctrl+O"),
-                ("Save / Save As", "Ctrl+S / Ctrl+Shift+S"),
-                ("Export… / Export PDF", "Ctrl+E / Ctrl+P"),
-                ("Close / Reopen tab", "Ctrl+W / Ctrl+Shift+T"),
-                ("Next / Previous tab", "Ctrl+Tab / Ctrl+Shift+Tab"),
-                ("Quit", "Ctrl+Q"),
-            ],
-        ),
-        (
-            "EDITING & SEARCH",
-            &[
-                ("Undo / Redo", "Ctrl+Z / Ctrl+Shift+Z, Ctrl+Y"),
-                ("Cut / Copy / Paste", "Ctrl+X / Ctrl+C / Ctrl+V"),
-                ("Paste plain text", "Ctrl+Shift+V"),
-                ("Select all", "Ctrl+A"),
-                ("Find / Find & Replace", "Ctrl+F / Ctrl+H"),
-                ("Next / Previous match", "F3 / Shift+F3"),
-            ],
-        ),
-        (
-            "FORMATTING",
-            &[
-                ("Bold / Italic / Underline", "Ctrl+B / Ctrl+I / Ctrl+U"),
-                ("Strikethrough / Inline code", "Ctrl+Shift+X / Ctrl+`"),
-                ("Insert link / Clear formatting", "Ctrl+K / Ctrl+\\"),
-                ("Normal / Headings 1–4", "Ctrl+Alt+0..4"),
-                ("Indent / Outdent", "Ctrl+] / Ctrl+["),
-                ("Insert page break", "Ctrl+Enter"),
-            ],
-        ),
-        (
-            "VIEW & NAVIGATION",
-            &[
-                ("Zen mode (hide/restore sidebars)", "Tab"),
-                ("Focus mode (hide all chrome)", "F11 / Esc"),
-                ("Zoom in / out", "Ctrl+= / Ctrl+- / Ctrl+Scroll"),
-                ("Zoom 100% / Fit to width", "Ctrl+1 / Ctrl+0"),
-                ("Outline sidebar", "Ctrl+Shift+O"),
-                ("Inspector panel", "Ctrl+Shift+I"),
-                ("Word count & statistics", "Ctrl+Shift+C"),
-            ],
-        ),
-        (
-            "MARKDOWN LIVE TRIGGERS",
-            &[
-                ("Headings 1 – 4", "# .. #### + Space"),
-                ("Bullet / Numbered list", "- or 1. + Space"),
-                ("Checklist item", "[] or [x] + Space"),
-                ("Quote / Code block", "> + Space / ``` + Enter"),
-                ("Horizontal rule", "--- + Space or Enter"),
-            ],
-        ),
-    ];
-
-    egui::ScrollArea::vertical()
-        .id_salt("modal_shortcuts_scroll")
-        .max_height(360.0)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-            for &(group, items) in GROUPS {
-                widgets::hairline_frame(theme)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        widgets::section_label(ui, theme, group);
-                        ui.add_space(4.0);
-                        for &(desc, keys) in items {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(desc).size(12.0).color(theme.text_secondary),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    keycap_badge(ui, theme, keys);
-                                });
-                            });
-                        }
-                    });
-            }
-        });
-
-    modal_footer_divider(ui, theme);
-
-    let mut outcome = DialogOutcome::None;
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if widgets::compact_action_button(ui, theme, "Close", true)
-            || escape_pressed
-            || enter_pressed
-        {
-            outcome = DialogOutcome::Close;
-        }
-    });
-    outcome
-}
-
-fn show_unsaved_changes(
-    ui: &mut Ui,
-    state: &AppState,
-    tab_queue: &[u64],
-    quit_after: bool,
-    theme: &ThemeColors,
-    escape_pressed: bool,
-) -> DialogOutcome {
-    let Some(&tab_id) = tab_queue.first() else {
-        return DialogOutcome::Close;
-    };
-    let name = state.tab_display_name(tab_id);
-    let remaining_vec = tab_queue[1..].to_vec();
-    let more = remaining_vec.len();
-
-    modal_header(ui, theme, "Unsaved Changes", None);
-
-    let prompt = if quit_after {
-        format!("Save changes to “{name}” before quitting?")
-    } else {
-        format!("Save changes to “{name}” before closing?")
-    };
-    ui.label(RichText::new(prompt).size(13.0).color(theme.text_primary));
-    ui.label(
-        RichText::new("Your changes will be lost if you close without saving.")
-            .size(12.0)
-            .color(theme.text_secondary),
-    );
-    if more > 0 {
-        let plural = if more == 1 { "document" } else { "documents" };
-        ui.label(
-            RichText::new(format!("{more} more unsaved {plural} waiting."))
-                .size(11.5)
-                .color(theme.text_muted),
-        );
-    }
-
-    modal_footer_divider(ui, theme);
-
-    let mut outcome = DialogOutcome::None;
-    ui.horizontal(|ui| {
-        if widgets::compact_action_button(ui, theme, "Discard", false) {
-            outcome = DialogOutcome::UnsavedDiscard {
-                tab_id,
-                remaining: remaining_vec.clone(),
-                quit_after,
-            };
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::compact_action_button(ui, theme, "Save", true) {
-                outcome = DialogOutcome::UnsavedSave {
-                    tab_id,
-                    remaining: remaining_vec.clone(),
-                    quit_after,
-                };
-            }
-            if widgets::compact_action_button(ui, theme, "Cancel", false) || escape_pressed {
-                outcome = DialogOutcome::UnsavedCancel;
-            }
-        });
-    });
-
-    outcome
-}
-
-fn show_crash_recovery(
-    ui: &mut Ui,
-    entries: &[RecoveryEntry],
-    theme: &ThemeColors,
-    escape_pressed: bool,
-) -> DialogOutcome {
-    modal_header(
-        ui,
-        theme,
-        "Recover Unsaved Documents",
-        Some("Wooly Docs found autosaved snapshots from a previous session."),
-    );
-
-    widgets::hairline_frame(theme)
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical()
-                .id_salt("modal_recovery_scroll")
-                .max_height(220.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    for entry in entries {
-                        let title = if entry.title.trim().is_empty() {
-                            "Untitled"
-                        } else {
-                            entry.title.as_str()
-                        };
-                        let path_text = entry
-                            .original_path
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Unsaved document".to_string());
-                        Frame::new()
-                            .fill(theme.bg_elevated)
-                            .stroke(Stroke::new(1.0, theme.border_subtle))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(egui::Margin::same(8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(title)
-                                        .size(12.5)
-                                        .strong()
-                                        .color(theme.text_primary),
-                                );
-                                ui.label(
-                                    RichText::new(path_text)
-                                        .size(11.0)
-                                        .color(theme.text_muted),
-                                );
-                            });
-                    }
-                });
-        });
-
-    modal_footer_divider(ui, theme);
-
-    let mut outcome = DialogOutcome::None;
-    ui.horizontal(|ui| {
-        if widgets::compact_action_button(ui, theme, "Discard", false) {
-            outcome = DialogOutcome::DiscardRecovery;
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::compact_action_button(ui, theme, "Recover Tabs", true) {
-                outcome = DialogOutcome::RecoverTabs(entries.to_vec());
-            }
-            if escape_pressed {
-                outcome = DialogOutcome::Close;
-            }
-        });
-    });
-
-    outcome
-}
-
-fn show_about(
-    ui: &mut Ui,
-    theme: &ThemeColors,
-    escape_pressed: bool,
-    enter_pressed: bool,
-) -> DialogOutcome {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Wooly Docs")
-                .size(16.0)
-                .strong()
-                .color(theme.text_primary),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            keycap_badge(ui, theme, concat!("v", env!("CARGO_PKG_VERSION")));
-        });
-    });
-    ui.label(
-        RichText::new("Darkline native rich-text document editor.")
-            .size(12.0)
-            .color(theme.text_secondary),
-    );
-    ui.add_space(4.0);
-
-    widgets::hairline_frame(theme)
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(
-                    "Fast, distraction-free writing with paginated and pageless layouts, embedded tables and images, live outline and statistics, and native export to .wdoc, Markdown, Word (.docx), HTML, and PDF.",
-                )
-                .size(12.0)
-                .color(theme.text_secondary),
-            );
-            ui.add_space(6.0);
-            modal_stat_row(ui, theme, "Engine", "Rust · egui · wgpu");
-            modal_stat_row(ui, theme, "Formats", ".wdoc · .md · .docx · .html · .pdf · .txt");
-        });
-
-    modal_footer_divider(ui, theme);
-
-    let mut outcome = DialogOutcome::None;
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if widgets::compact_action_button(ui, theme, "Close", true)
-            || escape_pressed
-            || enter_pressed
-        {
-            outcome = DialogOutcome::Close;
-        }
-    });
-    outcome
-}
-
-fn show_alert(
-    ui: &mut Ui,
-    title: &str,
-    message: &str,
-    theme: &ThemeColors,
-    escape_pressed: bool,
-    enter_pressed: bool,
-) -> DialogOutcome {
-    modal_header(ui, theme, title, None);
-
-    ui.label(
-        RichText::new(message)
-            .size(12.5)
-            .color(theme.text_secondary),
-    );
-
-    modal_footer_divider(ui, theme);
-
-    let mut outcome = DialogOutcome::None;
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if widgets::compact_action_button(ui, theme, "OK", true) || escape_pressed || enter_pressed
+    modal::right_aligned_row(ui, |ui| {
+        if action_button(ui, theme, "Close", ButtonKind::Primary)
+            || modal::enter_pressed(ctx, just_opened)
         {
             outcome = DialogOutcome::Close;
         }
@@ -1509,10 +1374,263 @@ fn format_count(n: usize) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(b as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::Document;
+    use egui_kittest::kittest::Queryable;
+    use egui_kittest::Harness;
+
+    struct DialogHarnessState {
+        modal: ModalDialog,
+        app_state: AppState,
+        last_outcome: DialogOutcome,
+    }
+
+    fn build_dialog_harness(modal: ModalDialog) -> Harness<'static, DialogHarnessState> {
+        let app_state = AppState::new_with_doc(Document::new_blank());
+        Harness::builder()
+            .with_size(egui::vec2(800.0, 600.0))
+            .with_accessibility_check(false)
+            .with_max_steps(8)
+            .build_ui_state(
+                |ui, st| {
+                    let ctx = ui.ctx().clone();
+                    let theme = ThemeColors::DARK;
+                    st.last_outcome =
+                        show_modal_dialog(&ctx, &mut st.modal, &mut st.app_state, &theme);
+                },
+                DialogHarnessState {
+                    modal,
+                    app_state,
+                    last_outcome: DialogOutcome::None,
+                },
+            )
+    }
+
+    fn escape_event() -> egui::Event {
+        egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn sample_update_info() -> UpdateInfo {
+        UpdateInfo {
+            version: crate::updater::Version::new(9, 9, 9),
+            tag_name: "v9.9.9".to_string(),
+            release_page_url: "https://github.com/Ldcracknell/wooly-docs/releases/tag/v9.9.9"
+                .to_string(),
+            download_url: "https://example.invalid/wooly-docs-9.9.9-linux-arch-x86_64.tar.gz"
+                .to_string(),
+            asset_name: "wooly-docs-9.9.9-linux-arch-x86_64.tar.gz".to_string(),
+            checksum_url: Some(
+                "https://example.invalid/wooly-docs-9.9.9-linux-arch-x86_64.tar.gz.sha256"
+                    .to_string(),
+            ),
+        }
+    }
+
+    #[test]
+    fn unsaved_changes_button_order_and_escape_behavior() {
+        let mut harness = build_dialog_harness(ModalDialog::UnsavedChanges {
+            tab_queue: vec![1],
+            quit_after: false,
+        });
+        harness.step();
+        harness.step();
+
+        let cancel_rect = harness.get_by_label("Cancel").rect();
+        let dont_save_rect = harness.get_by_label("Don't Save").rect();
+        let save_rect = harness.get_by_label("Save").rect();
+        assert!(
+            cancel_rect.center().x < dont_save_rect.center().x
+                && dont_save_rect.center().x < save_rect.center().x,
+            "expected Cancel < Don't Save < Save left-to-right; got cancel={cancel_rect:?}, dont_save={dont_save_rect:?}, save={save_rect:?}"
+        );
+
+        harness.event(escape_event());
+        harness.step();
+        assert!(matches!(
+            harness.state().last_outcome,
+            DialogOutcome::UnsavedCancel
+        ));
+    }
+
+    #[test]
+    fn crash_recovery_blocks_escape_and_has_canonical_button_order() {
+        let entries = vec![RecoveryEntry {
+            tab_id: 1,
+            file_name: "tab_1.wdoc.json".to_string(),
+            original_path: Some(PathBuf::from("/tmp/draft.wdoc")),
+            title: "Draft".to_string(),
+        }];
+        let mut harness = build_dialog_harness(ModalDialog::CrashRecovery { entries });
+        harness.step();
+        harness.step();
+
+        let discard_rect = harness.get_by_label("Discard All").rect();
+        let recover_rect = harness.get_by_label("Recover Tabs").rect();
+        assert!(
+            discard_rect.center().x < recover_rect.center().x,
+            "expected Discard All left of Recover Tabs"
+        );
+
+        harness.event(escape_event());
+        harness.step();
+        assert!(
+            matches!(harness.state().last_outcome, DialogOutcome::None),
+            "CrashRecovery must block Escape"
+        );
+    }
+
+    #[test]
+    fn overwrite_confirm_renders_cancel_left_of_replace_and_cancels_on_escape() {
+        let mut harness = build_dialog_harness(ModalDialog::OverwriteConfirm {
+            path: PathBuf::from("/tmp/existing.wdoc"),
+            pending: PendingOverwrite::Export {
+                format: ExportFormat::Pdf,
+            },
+        });
+        harness.step();
+        harness.step();
+
+        let cancel_rect = harness.get_by_label("Cancel").rect();
+        let replace_rect = harness.get_by_label("Replace").rect();
+        assert!(
+            cancel_rect.center().x < replace_rect.center().x,
+            "expected Cancel left of Replace"
+        );
+
+        // Destructive Replace must NOT auto-confirm on Enter.
+        harness.event(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        assert!(
+            matches!(harness.state().last_outcome, DialogOutcome::None),
+            "OverwriteConfirm must not confirm on Enter"
+        );
+
+        harness.event(escape_event());
+        harness.step();
+        assert!(matches!(
+            harness.state().last_outcome,
+            DialogOutcome::CancelOverwrite { .. }
+        ));
+    }
+
+    #[test]
+    fn update_dialog_states_block_escape_while_active_and_allow_escape_otherwise() {
+        // Checking blocks Escape
+        let mut checking = build_dialog_harness(ModalDialog::Update(UpdateDialogState::Checking));
+        checking.step();
+        checking.event(escape_event());
+        checking.step();
+        assert!(matches!(checking.state().last_outcome, DialogOutcome::None));
+
+        // Downloading blocks Escape
+        let mut downloading = build_dialog_harness(ModalDialog::Update(
+            UpdateDialogState::Downloading {
+                version: "9.9.9".to_string(),
+            },
+        ));
+        downloading.step();
+        downloading.event(escape_event());
+        downloading.step();
+        assert!(matches!(
+            downloading.state().last_outcome,
+            DialogOutcome::None
+        ));
+
+        // Available shows Later < View Release < Download & Install and Escape closes
+        let mut avail = build_dialog_harness(ModalDialog::Update(UpdateDialogState::Available(
+            sample_update_info(),
+        )));
+        avail.step();
+        avail.step();
+        let later = avail.get_by_label("Later").rect();
+        let view = avail.get_by_label("View Release").rect();
+        let install = avail.get_by_label("Download & Install").rect();
+        assert!(
+            later.center().x < view.center().x && view.center().x < install.center().x,
+            "expected Later < View Release < Download & Install"
+        );
+        avail.event(escape_event());
+        avail.step();
+        assert!(matches!(avail.state().last_outcome, DialogOutcome::Close));
+
+        // ManualAvailable shows Later < View Release (no Download & Install), opens URL, and Escape closes
+        let release_url =
+            "https://github.com/Ldcracknell/wooly-docs/releases/tag/v9.9.9".to_string();
+        let mut manual = build_dialog_harness(ModalDialog::Update(
+            UpdateDialogState::ManualAvailable {
+                version: "9.9.9".to_string(),
+                tag_name: "v9.9.9".to_string(),
+                release_page_url: release_url.clone(),
+            },
+        ));
+        manual.step();
+        manual.step();
+        let m_later = manual.get_by_label("Later").rect();
+        let m_view = manual.get_by_label("View Release").rect();
+        assert!(
+            m_later.center().x < m_view.center().x,
+            "expected Later left of View Release"
+        );
+        assert!(manual.query_by_label("Download & Install").is_none());
+        let pos = m_view.center();
+        manual.hover_at(pos);
+        manual.step();
+        manual.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        manual.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        manual.step();
+        assert!(matches!(
+            &manual.state().last_outcome,
+            DialogOutcome::OpenUrl(url) if url == &release_url
+        ));
+        manual.event(escape_event());
+        manual.step();
+        assert!(matches!(manual.state().last_outcome, DialogOutcome::Close));
+
+        // UpToDate & Error allow Escape
+        for state in [
+            UpdateDialogState::UpToDate {
+                current_version: "0.1.0".to_string(),
+            },
+            UpdateDialogState::Error("network error".to_string()),
+        ] {
+            let mut h = build_dialog_harness(ModalDialog::Update(state));
+            h.step();
+            let _ = h.get_by_label("Close");
+            h.event(escape_event());
+            h.step();
+            assert!(matches!(h.state().last_outcome, DialogOutcome::Close));
+        }
+    }
 }

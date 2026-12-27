@@ -5,9 +5,8 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
-const CONFIG_DIR: &str = "wooly-docs";
 const RECOVERY_SUBDIR: &str = "recovery";
 const MANIFEST_FILE: &str = "manifest.json";
 const RECOVERY_EXT: &str = ".wdoc.json";
@@ -32,38 +31,7 @@ pub struct RecoveryManifest {
 
 /// Platform crash-recovery directory (`~/.config/wooly-docs/recovery/` or `%APPDATA%\wooly-docs\recovery\`).
 pub fn recovery_dir() -> PathBuf {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        #[cfg(windows)]
-        {
-            let base = std::env::var_os("APPDATA")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    let mut h = std::env::var_os("USERPROFILE")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("."));
-                    h.push("AppData");
-                    h.push("Roaming");
-                    h
-                });
-            return base.join(CONFIG_DIR).join(RECOVERY_SUBDIR);
-        }
-        #[cfg(not(windows))]
-        {
-            let base = std::env::var_os("XDG_CONFIG_HOME")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    std::env::var_os("HOME")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("."))
-                        .join(".config")
-                });
-            base.join(CONFIG_DIR).join(RECOVERY_SUBDIR)
-        }
-    })
-    .clone()
+    crate::settings::config_dir().join(RECOVERY_SUBDIR)
 }
 
 fn valid_entry_file_name(name: &str) -> bool {
@@ -85,35 +53,8 @@ fn parse_tab_file_name(name: &str) -> Option<u64> {
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("recovery");
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{file_name}.wooly-tmp-{}-{n}", std::process::id()));
-    let result = (|| -> Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        if std::fs::metadata(path).is_ok_and(|meta| !meta.is_file()) {
-            bail!("recovery path {} is not a regular file", path.display());
-        }
-        std::fs::rename(&tmp, path)?;
-        #[cfg(not(windows))]
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+    wooly_settings::atomic_write(path, bytes)
+        .with_context(|| format!("failed to write recovery file {}", path.display()))
 }
 
 fn write_manifest_locked(dir: &Path, manifest: &RecoveryManifest) -> Result<()> {

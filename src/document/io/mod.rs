@@ -7,9 +7,7 @@ pub mod pdf;
 pub mod wdoc;
 
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 
@@ -91,7 +89,7 @@ pub fn load_document(path: &Path) -> Result<Document> {
                 .with_context(|| format!("failed to read HTML file {}", path.display()))?;
             html::from_html(&text)
         }
-        "txt" | _ => {
+        _ => {
             let text = fs::read_to_string(path)
                 .with_context(|| format!("failed to read text file {}", path.display()))?;
             from_plain_text(&text)
@@ -200,8 +198,6 @@ pub fn from_plain_text(text: &str) -> Document {
 
 /// Write bytes atomically by writing to a sibling temporary file and renaming into place.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).with_context(|| {
@@ -210,46 +206,8 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         }
     }
 
-    let tmp_path = sibling_temp_path(path, TMP_COUNTER.fetch_add(1, Ordering::Relaxed));
-    let write_res = (|| -> Result<()> {
-        let mut file = fs::File::create(&tmp_path)
-            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
-        file.write_all(bytes)
-            .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
-        let _ = file.sync_all();
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| {
-            format!(
-                "failed to rename temp file {} to {}",
-                tmp_path.display(),
-                path.display()
-            )
-        });
-    }
-
-    Ok(())
-}
-
-fn sibling_temp_path(path: &Path, seq: u64) -> PathBuf {
-    let pid = std::process::id();
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("document");
-    let tmp_name = format!(".{file_name}.{pid}.{seq}.tmp");
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    }
+    wooly_settings::atomic_write(path, bytes)
+        .with_context(|| format!("failed to atomically write {}", path.display()))
 }
 
 /// Dependency-free standard base64 encoder.

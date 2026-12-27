@@ -1141,11 +1141,10 @@ pub fn select_word_at(doc: &Document, pos: DocPosition) -> DocSelection {
     }
 
     let mut idx = pos.offset.min(chars.len());
-    if idx == chars.len() {
-        idx -= 1;
-    } else if char_word_class(chars[idx]) == WordClass::Whitespace
-        && idx > 0
-        && char_word_class(chars[idx - 1]) == WordClass::Word
+    if idx == chars.len()
+        || (char_word_class(chars[idx]) == WordClass::Whitespace
+            && idx > 0
+            && char_word_class(chars[idx - 1]) == WordClass::Word)
     {
         idx -= 1;
     }
@@ -1219,8 +1218,14 @@ pub fn selected_plain_text(doc: &Document, sel: &DocSelection) -> String {
     }
 
     let mut parts = Vec::with_capacity(end.block - start.block + 1);
-    for b in start.block..=end.block {
-        let part = match &doc.blocks[b] {
+    for (b, block) in doc
+        .blocks
+        .iter()
+        .enumerate()
+        .take(end.block + 1)
+        .skip(start.block)
+    {
+        let part = match block {
             Block::Paragraph(p) => {
                 let plain = p.plain_text();
                 if b == start.block {
@@ -1265,8 +1270,14 @@ pub fn selected_runs_clone(doc: &Document, sel: &DocSelection) -> Vec<Block> {
     }
 
     let mut out = Vec::with_capacity(end.block - start.block + 1);
-    for b in start.block..=end.block {
-        match &doc.blocks[b] {
+    for (b, block) in doc
+        .blocks
+        .iter()
+        .enumerate()
+        .take(end.block + 1)
+        .skip(start.block)
+    {
+        match block {
             Block::Paragraph(p) => {
                 let mut cloned = p.clone();
                 if b == start.block {
@@ -1378,8 +1389,10 @@ pub fn paste_rich_blocks(doc: &mut Document, sel: &mut DocSelection, blocks: &[B
             }
             other => {
                 replacement.push(other.clone());
-                let mut trailing = ParagraphBlock::default();
-                trailing.runs = right_runs;
+                let mut trailing = ParagraphBlock {
+                    runs: right_runs,
+                    ..Default::default()
+                };
                 trailing.normalize_runs();
                 final_block_rel = replacement.len();
                 final_offset = 0;
@@ -1411,8 +1424,10 @@ pub fn paste_rich_blocks(doc: &mut Document, sel: &mut DocSelection, blocks: &[B
             }
             other => {
                 replacement.push(other.clone());
-                let mut trailing = ParagraphBlock::default();
-                trailing.runs = right_runs;
+                let mut trailing = ParagraphBlock {
+                    runs: right_runs,
+                    ..Default::default()
+                };
                 trailing.normalize_runs();
                 final_block_rel = replacement.len();
                 final_offset = 0;
@@ -2347,8 +2362,10 @@ mod tests {
     #[test]
     fn find_and_replace_case_whole_word_and_preserves_format() {
         let mut doc = Document::new_blank();
-        let mut bold = TextFormat::default();
-        bold.bold = true;
+        let bold = TextFormat {
+            bold: true,
+            ..Default::default()
+        };
         doc.blocks = vec![Block::Paragraph(ParagraphBlock::with_runs(
             BlockStyle::Normal,
             vec![

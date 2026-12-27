@@ -1,12 +1,12 @@
 # wooly-docs
 
-Native rich-text document editor written in Rust + `egui` (`eframe` 0.38 / `wgpu`), designed as a faithful Darkline sibling to [wooly-paint](https://github.com/Ldcracknell/wooly-paint).
+Native rich-text document editor written in Rust + `egui` (`eframe` 0.38 / `wgpu`), designed as a Wooly Suite sibling to [wooly-paint](https://github.com/Ldcracknell/wooly-paint).
 
 ![wooly-docs](./src/assets/gui-example.png)
 
 ## Features
 
-- **Darkline UI & Themes**: OLED-dark and crisp light themes (`System` / `Dark` / `Light`), custom borderless CSD tab strip with draggable tabs, inset workspace card, resizable sidebars, and distraction-free Focus Mode (`F11`).
+- **Wooly UI & Themes**: Flat, neutral-monochrome, hairline-bordered OLED-dark and crisp light themes (`System` / `Dark` / `Light`), custom borderless CSD tab strip with draggable tabs, inset workspace card, resizable sidebars, and distraction-free Focus Mode (`F11`).
 - **Paginated & Pageless Rich-Text Editor**:
   - Real WYSIWYG canvas with multi-page layout, horizontal ruler, headers/footers, page numbers, and `White`, `Sepia`, or `Dark` paper appearances.
   - Block styles (`Normal`, `Title`, `Subtitle`, `Heading 1–4`, `Quote`, `Code Block`, `Callout`), inline formatting (**bold**, *italic*, underline, ~~strikethrough~~, `inline code`, superscript, subscript, text & highlight colors, hyperlinks), alignments, line/paragraph spacing, and indentation.

@@ -594,7 +594,7 @@ impl<'a> PdfBuilder<'a> {
             let mut wrapped_cells: Vec<Vec<String>> = Vec::with_capacity(cols);
             let mut max_lines = 1usize;
 
-            for ci in 0..cols {
+            for (ci, &col_w) in col_widths.iter().enumerate().take(cols) {
                 let cell = row.get(ci);
                 let text = cell.map(|c| c.text.as_str()).unwrap_or("");
                 let bold = is_header || cell.is_some_and(|c| c.bold);
@@ -603,7 +603,7 @@ impl<'a> PdfBuilder<'a> {
                     bold,
                     italic: false,
                 };
-                let usable = (col_widths[ci] - pad_x * 2.0).max(20.0);
+                let usable = (col_w - pad_x * 2.0).max(20.0);
                 let lines = wrap_plain_text(text, font, cell_font_size, usable);
                 max_lines = max_lines.max(lines.len().max(1));
                 wrapped_cells.push(lines);
@@ -613,10 +613,9 @@ impl<'a> PdfBuilder<'a> {
             let row_bottom = builder.cursor_y - row_h;
             let mut x = builder.margin_left;
 
-            for ci in 0..cols {
-                let cw = col_widths[ci];
+            for (ci, &cw) in col_widths.iter().enumerate().take(cols) {
                 let cell = row.get(ci);
-                let bg = cell.and_then(|c| c.bg_color).map(rgba_to_rgb_f32).or_else(|| {
+                let bg = cell.and_then(|c| c.bg_color).map(rgba_to_rgb_f32).or({
                     if is_header {
                         Some([0.94, 0.95, 0.97])
                     } else {
@@ -872,7 +871,7 @@ impl<'a> PdfBuilder<'a> {
             } else {
                 default_color
             };
-            let highlight = fmt.highlight.map(rgba_to_rgb_f32).or_else(|| {
+            let highlight = fmt.highlight.map(rgba_to_rgb_f32).or({
                 if fmt.code {
                     Some([0.94, 0.95, 0.96])
                 } else {
@@ -997,7 +996,7 @@ impl<'a> PdfBuilder<'a> {
 
         let write_obj = |out: &mut Vec<u8>, offsets: &mut [usize], id: usize, body: &[u8]| {
             offsets[id] = out.len();
-            let _ = write!(out, "{id} 0 obj\n");
+            let _ = writeln!(out, "{id} 0 obj");
             out.extend_from_slice(body);
             if !body.ends_with(b"\n") {
                 out.push(b'\n');
@@ -1099,7 +1098,7 @@ impl<'a> PdfBuilder<'a> {
         let _ = write!(out, "xref\n0 {}\n", total_objs + 1);
         out.extend_from_slice(b"0000000000 65535 f \n");
         for &off in offsets.iter().skip(1) {
-            let _ = write!(out, "{off:010} 00000 n \n");
+            let _ = writeln!(out, "{off:010} 00000 n ");
         }
 
         // Trailer

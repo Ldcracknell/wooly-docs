@@ -180,11 +180,7 @@ impl TabDoc {
     /// Reconcile `modified` state with undo history / `saved_revision` and sync `typing_format`.
     #[allow(dead_code)]
     pub fn sync_modified_from_history(&mut self) {
-        if !self.history.can_undo() && self.saved_revision == 0 {
-            self.modified = false;
-        } else {
-            self.modified = true;
-        }
+        self.modified = self.history.can_undo() || self.saved_revision != 0;
         self.sync_typing_format();
     }
 }
@@ -526,9 +522,7 @@ impl AppState {
         if path.as_os_str().is_empty() {
             return;
         }
-        self.settings.recent_files.retain(|p| p != &path);
-        self.settings.recent_files.insert(0, path);
-        self.settings.recent_files.truncate(MAX_RECENT_FILES);
+        wooly_settings::record_recent_path(&mut self.settings.recent_files, path, MAX_RECENT_FILES);
     }
 
     /// Locate an already-open tab matching `path` (exact or canonicalized).
@@ -835,8 +829,10 @@ mod tests {
     #[test]
     fn tab_saved_revision_and_sync_typing_format() {
         let mut doc = Document::new_blank();
-        let mut bold = TextFormat::default();
-        bold.bold = true;
+        let bold = TextFormat {
+            bold: true,
+            ..Default::default()
+        };
         doc.blocks = vec![Block::Paragraph(crate::document::ParagraphBlock::with_runs(
             BlockStyle::Normal,
             vec![crate::document::Run::styled("bold", bold.clone())],

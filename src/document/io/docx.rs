@@ -93,30 +93,28 @@ pub fn to_docx_bytes(doc: &Document) -> Result<Vec<u8>> {
                     }
                 }
             }
-            Block::Image(img) => {
-                if !image_rids.contains_key(&img.image_id) {
-                    if let Some(asset) = doc.images.get(&img.image_id) {
-                        let (ext, mime) = media_type_for_mime(&asset.mime);
-                        let media_idx = media_entries.len() + 1;
-                        let target = format!("media/image{media_idx}.{ext}");
-                        let archive_path = format!("word/{target}");
-                        let rid = format!("rId{next_rid}");
-                        next_rid += 1;
-                        image_rids.insert(img.image_id.clone(), rid.clone());
-                        rels.push(RelEntry {
-                            id: rid,
-                            rel_type: REL_IMAGE,
-                            target,
-                            external: false,
-                        });
-                        media_exts.insert((ext, mime));
-                        media_entries.push(MediaEntry {
-                            archive_path,
-                            ext,
-                            mime,
-                            bytes: asset.bytes.clone(),
-                        });
-                    }
+            Block::Image(img) if !image_rids.contains_key(&img.image_id) => {
+                if let Some(asset) = doc.images.get(&img.image_id) {
+                    let (ext, mime) = media_type_for_mime(&asset.mime);
+                    let media_idx = media_entries.len() + 1;
+                    let target = format!("media/image{media_idx}.{ext}");
+                    let archive_path = format!("word/{target}");
+                    let rid = format!("rId{next_rid}");
+                    next_rid += 1;
+                    image_rids.insert(img.image_id.clone(), rid.clone());
+                    rels.push(RelEntry {
+                        id: rid,
+                        rel_type: REL_IMAGE,
+                        target,
+                        external: false,
+                    });
+                    media_exts.insert((ext, mime));
+                    media_entries.push(MediaEntry {
+                        archive_path,
+                        ext,
+                        mime,
+                        bytes: asset.bytes.clone(),
+                    });
                 }
             }
             _ => {}
@@ -689,12 +687,12 @@ fn write_table_xml<W: Write>(w: &mut Writer<W>, doc: &Document, t: &TableBlock) 
             w.write_event(Event::Empty(BytesStart::new("w:tblHeader")))?;
             w.write_event(Event::End(BytesEnd::new("w:trPr")))?;
         }
-        for ci in 0..cols {
+        for (ci, &col_twip) in col_twips.iter().enumerate().take(cols) {
             let cell = row.get(ci).cloned().unwrap_or_default();
             w.write_event(Event::Start(BytesStart::new("w:tc")))?;
 
             w.write_event(Event::Start(BytesStart::new("w:tcPr")))?;
-            let cw_s = col_twips[ci].to_string();
+            let cw_s = col_twip.to_string();
             let mut tcw = BytesStart::new("w:tcW");
             tcw.push_attribute(("w:w", cw_s.as_str()));
             tcw.push_attribute(("w:type", "dxa"));
