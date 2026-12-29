@@ -9,10 +9,10 @@ use egui::{Color32, CornerRadius, Response, Sense, Stroke, Ui, Vec2};
 pub use wooly_ui::widgets::{
     action_button, action_button_response, hairline_frame, hover_tooltip, hover_tooltip_lazy,
     panel_frame, section_label, segmented_control, segmented_control_full_width, slider,
-    subtle_divider, tab_pill_item, toolbar_action_button, toolbar_action_button_response,
-    window_control_button, workspace_card_frame, ButtonKind, TabPill, TabPillResponse,
-    WindowControlKind, ICON_BTN_COMPACT, WINDOW_CONTROL_H, WINDOW_CONTROL_SPACING,
-    WINDOW_CONTROL_W,
+    subtle_divider, tab_pill_item, text_toggle_button_compact, toolbar_action_button,
+    toolbar_action_button_response, window_control_button, workspace_card_frame, ButtonKind,
+    TabPill, TabPillResponse, WindowControlKind, ICON_BTN_COMPACT, WINDOW_CONTROL_H,
+    WINDOW_CONTROL_SPACING, WINDOW_CONTROL_W,
 };
 
 #[allow(dead_code)]
@@ -121,7 +121,14 @@ pub fn color_swatch_button(
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), fill);
     }
-    if enabled && (response.hovered() || response.is_pointer_button_down_on()) {
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.5, theme.focus_ring),
+            egui::StrokeKind::Inside,
+        );
+    } else if enabled && (response.hovered() || response.is_pointer_button_down_on()) {
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(6),
@@ -183,6 +190,7 @@ pub fn color_swatch_button(
         }
     }
 
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
     hover_tooltip(response, tooltip)
 }
 
@@ -226,12 +234,21 @@ pub fn color_palette_popup_grid(
             };
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(6), fill);
-            ui.painter().rect_stroke(
-                rect,
-                CornerRadius::same(6),
-                Stroke::new(1.0, border),
-                egui::StrokeKind::Inside,
-            );
+            if ui.is_enabled() && resp.has_focus() {
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.5, theme.focus_ring),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, border),
+                    egui::StrokeKind::Inside,
+                );
+            }
 
             // Subtle crossed swatch chip on the left
             let chip = egui::Rect::from_center_size(
@@ -297,7 +314,14 @@ pub fn color_palette_popup_grid(
                         egui::StrokeKind::Inside,
                     );
 
-                    if selected {
+                    if ui.is_enabled() && resp.has_focus() {
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(4),
+                            Stroke::new(1.5, theme.focus_ring),
+                            egui::StrokeKind::Outside,
+                        );
+                    } else if selected {
                         ui.painter().rect_stroke(
                             rect,
                             CornerRadius::same(4),
@@ -313,6 +337,9 @@ pub fn color_palette_popup_grid(
                         );
                     }
 
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, name)
+                    });
                     let resp = hover_tooltip(resp, name);
                     if resp.clicked() {
                         chosen = Some(Some(rgba));

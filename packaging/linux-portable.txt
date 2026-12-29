@@ -1,0 +1,40 @@
+Wooly Docs — Linux binary (built on Arch Linux x86_64)
+
+This build is linked against Arch’s glibc. It is a single binary (egui + wgpu)
+intended for Arch Linux and other rolling distros with a compatible glibc when
+you do not want to compile from source.
+
+Supported document formats: .wdoc, .md, .docx, .html, .txt (plus .pdf export).
+
+Run
+  chmod +x wooly-docs
+  ./wooly-docs [FILE]...
+
+Taskbar / dock icon (KDE, GNOME, etc.)
+  If you pin the raw binary, the icon often becomes a blank “document” when the app
+  is closed. Install a proper menu entry once, then pin “Wooly Docs” from the app
+  menu instead.
+
+  From this folder, run:
+
+    ./install-portable-menu.sh
+
+  Then launch Wooly Docs from the app menu (or KRunner) and pin that entry.
+  On KDE, remove any old pinned shortcut first, then pin again from the menu.
+
+Runtime on Arch (GPU + desktop integration)
+  sudo pacman -S --needed libxkbcommon wayland libx11 libxcursor libxi vulkan-icd-loader mesa
+
+Other distributions need equivalent packages: Vulkan or Mesa/OpenGL drivers,
+Wayland and/or X11 client libraries, and libxkbcommon. File dialogs use
+xdg-desktop-portal (no GTK required). Clipboard uses X11 or Wayland via arboard.
+
+Build from source (Arch)
+  Install the runtime packages above plus base-devel pkgconf, then run:
+  cargo build --release --locked
+
+If the binary fails to start, build from the repository instead:
+  https://github.com/Ldcracknell/wooly-docs
+
+From a git checkout you can instead run scripts/install-desktop-user.sh (pass the
+path to this binary if needed).

@@ -984,7 +984,7 @@ fn show_page_tab(ui: &mut Ui, state: &mut AppState, theme: &ThemeColors) -> Insp
                     widgets::section_label(ui, theme, "HEADERS & FOOTERS");
                     ui.add_space(6.0);
 
-                    ui.checkbox(&mut draft.show_header, "Show Header");
+                    ui.checkbox(&mut draft.show_header, "Header");
                     if draft.show_header
                         && ui
                             .add(
@@ -998,7 +998,7 @@ fn show_page_tab(ui: &mut Ui, state: &mut AppState, theme: &ThemeColors) -> Insp
                     }
 
                     ui.add_space(2.0);
-                    ui.checkbox(&mut draft.show_footer, "Show Footer");
+                    ui.checkbox(&mut draft.show_footer, "Footer");
                     if draft.show_footer
                         && ui
                             .add(
@@ -1012,7 +1012,7 @@ fn show_page_tab(ui: &mut Ui, state: &mut AppState, theme: &ThemeColors) -> Insp
                     }
 
                     ui.add_space(2.0);
-                    ui.checkbox(&mut draft.show_page_numbers, "Page Numbers");
+                    ui.checkbox(&mut draft.show_page_numbers, "Show page numbers");
                 });
 
             // 5. DOCUMENT DEFAULTS card
@@ -1104,28 +1104,38 @@ fn margin_drag_cell(ui: &mut Ui, theme: &ThemeColors, label: &str, value_in: &mu
 }
 
 fn style_pill(ui: &mut Ui, theme: &ThemeColors, label: &str, active: bool, width: f32) -> bool {
+    let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width.max(32.0), 24.0), Sense::click());
     let fill = if active {
         theme.bg_active
-    } else if response.hovered() {
+    } else if enabled && response.hovered() {
         theme.bg_hover
     } else {
         theme.bg_elevated
     };
-    let stroke = if active || response.hovered() {
+    let stroke = if active || (enabled && response.hovered()) {
         theme.border_strong
     } else {
         theme.border_subtle
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(5), fill);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(5),
-        Stroke::new(1.0, stroke),
-        egui::StrokeKind::Inside,
-    );
-    let text_color = if active || response.hovered() {
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(1.5, theme.focus_ring),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let text_color = if active || (enabled && response.hovered()) {
         theme.text_primary
     } else {
         theme.text_secondary
@@ -1138,7 +1148,8 @@ fn style_pill(ui: &mut Ui, theme: &ThemeColors, label: &str, active: bool, width
         galley,
         text_color,
     );
-    response.clicked()
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, active, label));
+    enabled && response.clicked()
 }
 
 fn small_outlined_button(
@@ -1149,9 +1160,10 @@ fn small_outlined_button(
     enabled: bool,
 ) -> bool {
     ui.add_enabled_ui(enabled, |ui| {
+        let is_enabled = ui.is_enabled();
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(width.max(36.0), 24.0), Sense::click());
-        let fill = if !enabled {
+        let fill = if !is_enabled {
             theme.bg_elevated
         } else if response.is_pointer_button_down_on() {
             theme.bg_active
@@ -1160,20 +1172,29 @@ fn small_outlined_button(
         } else {
             theme.bg_elevated
         };
-        let border = if enabled && response.hovered() {
+        let border = if is_enabled && response.hovered() {
             theme.border_strong
         } else {
             theme.border_subtle
         };
         ui.painter()
             .rect_filled(rect, CornerRadius::same(5), fill);
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(5),
-            Stroke::new(1.0, border),
-            egui::StrokeKind::Inside,
-        );
-        let text_color = if !enabled {
+        if is_enabled && response.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(5),
+                Stroke::new(1.5, theme.focus_ring),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(5),
+                Stroke::new(1.0, border),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let text_color = if !is_enabled {
             theme.text_muted
         } else if response.hovered() {
             theme.text_primary
@@ -1185,7 +1206,8 @@ fn small_outlined_button(
             .layout_no_wrap(label.to_owned(), FontId::proportional(11.5), text_color);
         ui.painter()
             .galley(rect.center() - galley.size() * 0.5, galley, text_color);
-        enabled && response.clicked()
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, is_enabled, label));
+        is_enabled && response.clicked()
     })
     .inner
 }
@@ -1196,30 +1218,44 @@ fn danger_row_button(
     theme: &ThemeColors,
     label: &str,
 ) -> bool {
+    let enabled = ui.is_enabled();
     let w = ui.available_width().max(60.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(w, 25.0), Sense::click());
-    let fill = if response.is_pointer_button_down_on() {
+    let fill = if !enabled {
+        theme.bg_elevated
+    } else if response.is_pointer_button_down_on() {
         theme.bg_active
     } else if response.hovered() {
         theme.bg_hover
     } else {
         theme.bg_elevated
     };
-    let border = if response.hovered() {
+    let border = if enabled && response.hovered() {
         theme.danger
     } else {
         theme.border_subtle
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(5), fill);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(5),
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(1.5, theme.focus_ring),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+    }
 
-    let fg = if response.hovered() {
+    let fg = if !enabled {
+        theme.text_muted
+    } else if response.hovered() {
         theme.danger
     } else {
         theme.text_secondary
@@ -1247,7 +1283,8 @@ fn danger_row_button(
         fg,
     );
 
-    response.clicked()
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    enabled && response.clicked()
 }
 
 /// Compact inline swatch strip with label + Reset button.
@@ -1261,12 +1298,13 @@ fn inline_swatch_strip(
     reset_label: &str,
 ) -> Option<Option<Rgba>> {
     let mut picked: Option<Option<Rgba>> = None;
+    let enabled = ui.is_enabled();
 
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(11.5).color(theme.text_secondary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 18.0), Sense::click());
-            let hovered = resp.hovered();
+            let hovered = enabled && resp.hovered();
             if hovered || current.is_none() {
                 ui.painter().rect_filled(
                     rect,
@@ -1276,6 +1314,14 @@ fn inline_swatch_strip(
                     } else {
                         theme.bg_elevated
                     },
+                );
+            }
+            if enabled && resp.has_focus() {
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(4),
+                    Stroke::new(1.5, theme.focus_ring),
+                    egui::StrokeKind::Inside,
                 );
             }
             let fg = if hovered {
@@ -1290,7 +1336,8 @@ fn inline_swatch_strip(
                 FontId::proportional(10.5),
                 fg,
             );
-            if resp.clicked() {
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, reset_label));
+            if enabled && resp.clicked() {
                 picked = Some(None);
             }
         });
@@ -1322,14 +1369,21 @@ fn inline_swatch_strip(
                 Stroke::new(1.0, subtle_border),
                 egui::StrokeKind::Inside,
             );
-            if selected {
+            if enabled && resp.has_focus() {
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(4),
+                    Stroke::new(1.5, theme.focus_ring),
+                    egui::StrokeKind::Outside,
+                );
+            } else if selected {
                 ui.painter().rect_stroke(
                     rect,
                     CornerRadius::same(4),
                     Stroke::new(1.5, theme.accent),
                     egui::StrokeKind::Outside,
                 );
-            } else if resp.hovered() {
+            } else if enabled && resp.hovered() {
                 ui.painter().rect_stroke(
                     rect,
                     CornerRadius::same(4),
@@ -1337,6 +1391,9 @@ fn inline_swatch_strip(
                     egui::StrokeKind::Inside,
                 );
             }
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, name)
+            });
             if widgets::hover_tooltip(resp, name).clicked() {
                 picked = Some(Some(rgba));
             }
@@ -1344,4 +1401,32 @@ fn inline_swatch_strip(
     });
 
     picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::Document;
+
+    #[test]
+    fn inspector_style_and_page_tabs_render_with_canonical_labels() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new_with_doc(Document::new_blank());
+        let mut atlas = IconAtlas::new();
+        let mut panel = InspectorPanelState { active_tab: 0 };
+
+        for theme in [ThemeColors::dark(), ThemeColors::light()] {
+            panel.active_tab = 0;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = show_inspector_panel(ui, &mut panel, &mut state, &mut atlas, &theme);
+            });
+            out.textures_delta.clear();
+
+            panel.active_tab = 1;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = show_inspector_panel(ui, &mut panel, &mut state, &mut atlas, &theme);
+            });
+            out.textures_delta.clear();
+        }
+    }
 }

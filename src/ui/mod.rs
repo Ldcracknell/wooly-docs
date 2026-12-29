@@ -32,7 +32,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use top_bar::TopBarAction;
 use wooly_ui::chrome::{
-    handle_csd_resize, paint_csd_border, paint_drop_files_overlay, show_sidebar_resize_handle,
+    disable_ui_zoom_with_keyboard, handle_csd_resize, paint_csd_border, paint_drop_files_overlay,
+    show_sidebar_resize_handle, sync_window_title as suite_sync_window_title,
     translate_text_clipboard_shortcuts, ToastState, OPTIONS_BAR_HEIGHT, STATUS_HUD_HEIGHT,
     TOP_BAR_HEIGHT, WORKSPACE_TOOLBAR_HEIGHT,
 };
@@ -93,7 +94,7 @@ pub struct WoolyApp {
 impl WoolyApp {
     pub fn new(cc: &eframe::CreationContext<'_>, open_paths: Vec<PathBuf>) -> Self {
         install_fonts(&cc.egui_ctx);
-        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        disable_ui_zoom_with_keyboard(&cc.egui_ctx);
         let loaded_settings = settings::load_settings();
         let state = AppState::new_with_settings(DocTemplate::Welcome.create(), loaded_settings);
         let theme = resolve_theme(&cc.egui_ctx, state.settings.color_theme);
@@ -252,6 +253,7 @@ impl WoolyApp {
                         if self.modal.is_none() {
                             match result {
                                 Ok(UpdateCheckResult::UpdateAvailable(info)) => {
+                                    wooly_ui::modal::reset_modal_open_state(ctx, "Updates");
                                     self.modal = Some(ModalDialog::Update(
                                         UpdateDialogState::Available(info),
                                     ));
@@ -261,6 +263,7 @@ impl WoolyApp {
                                     tag_name,
                                     release_page_url,
                                 }) => {
+                                    wooly_ui::modal::reset_modal_open_state(ctx, "Updates");
                                     self.modal = Some(ModalDialog::Update(
                                         UpdateDialogState::ManualAvailable {
                                             version: version.to_string(),
@@ -296,6 +299,7 @@ impl WoolyApp {
                             ),
                             Err(err) => UpdateDialogState::Error(err),
                         };
+                        wooly_ui::modal::reset_modal_open_state(ctx, "Updates");
                         self.modal = Some(ModalDialog::Update(next));
                     }
                 }
@@ -324,6 +328,7 @@ impl WoolyApp {
                             )));
                         }
                         Err(err) => {
+                            wooly_ui::modal::reset_modal_open_state(ctx, "Updates");
                             self.modal = Some(ModalDialog::Update(UpdateDialogState::Error(err)));
                         }
                     }
@@ -346,15 +351,13 @@ impl WoolyApp {
     fn sync_window_title(&mut self, ctx: &egui::Context) {
         let tab = self.state.active_tab();
         let name = self.state.tab_display_name(tab.id);
-        let title = if tab.modified {
-            format!("• {name} — Wooly Docs")
-        } else {
-            format!("{name} — Wooly Docs")
-        };
-        if title != self.last_window_title {
-            self.last_window_title = title.clone();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
-        }
+        suite_sync_window_title(
+            ctx,
+            &mut self.last_window_title,
+            &name,
+            tab.modified,
+            "Wooly Docs",
+        );
     }
 
     fn prune_closed_tab_textures(&mut self) {
@@ -2127,6 +2130,9 @@ impl WoolyApp {
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+        if self.modal.is_some() {
+            return;
+        }
         for file in dropped {
             let path = egui::DroppedFile::path(file.as_ref()).to_path_buf();
             if !path.as_os_str().is_empty() {
@@ -2205,7 +2211,7 @@ impl WoolyApp {
     pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if !self.options_initialized {
-            ctx.options_mut(|o| o.zoom_with_keyboard = false);
+            disable_ui_zoom_with_keyboard(&ctx);
             self.options_initialized = true;
         }
         self.poll_update_events(&ctx);
@@ -2708,7 +2714,7 @@ impl WoolyApp {
             self.handle_dialog_outcome(&ctx, outcome);
         }
 
-        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+        if self.modal.is_none() && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             paint_drop_files_overlay(
                 &ctx,
                 &theme,
@@ -3467,5 +3473,153 @@ mod tests {
             "Close button should sit near right edge of 1280px window, got right={}",
             close_rect.right()
         );
+    }
+
+    #[test]
+    fn window_title_sync_and_zoom_with_keyboard_disabled() {
+        let _guard = VISUAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut doc = Document::new_blank();
+        doc.path = Some(PathBuf::from("/tmp/notes.wdoc"));
+        let state = AppState::new_with_doc(doc);
+        let app = WoolyApp::new_for_test(state, ThemeColors::DARK);
+        let mut harness = harness_for(app);
+        harness.step();
+
+        assert!(
+            !harness.ctx.options(|o| o.zoom_with_keyboard),
+            "UI keyboard zoom must be disabled so Ctrl+=/-/0 controls document zoom"
+        );
+        assert_eq!(harness.state().last_window_title, "notes.wdoc — Wooly Docs");
+
+        harness.state_mut().state.active_tab_mut().mark_modified();
+        harness.step();
+        assert_eq!(
+            harness.state().last_window_title,
+            "• notes.wdoc — Wooly Docs"
+        );
+
+        let u1 = harness.state_mut().state.add_tab(Document::new_blank());
+        let u2 = harness.state_mut().state.add_tab(Document::new_blank());
+        harness.state_mut().state.select_tab(u1);
+        harness.step();
+        assert_eq!(harness.state().last_window_title, "Untitled — Wooly Docs");
+        harness.state_mut().state.select_tab(u2);
+        harness.step();
+        assert_eq!(harness.state().last_window_title, "Untitled 2 — Wooly Docs");
+    }
+
+    #[derive(Debug)]
+    struct TestDroppedFile(PathBuf);
+
+    impl egui::DroppedFile for TestDroppedFile {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+
+    fn shapes_contain_text(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+        fn visit(shape: &egui::epaint::Shape, needle: &str) -> bool {
+            match shape {
+                egui::epaint::Shape::Text(t) => t.galley.job.text.contains(needle),
+                egui::epaint::Shape::Vec(v) => v.iter().any(|s| visit(s, needle)),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|c| visit(&c.shape, needle))
+    }
+
+    #[test]
+    fn dropped_files_and_drop_overlay_are_suppressed_while_modal_open() {
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wooly_docs_drop_modal_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("dropped.txt");
+        std::fs::write(&file, "hello dropped world").unwrap();
+
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let state = AppState::new_with_doc(Document::new_blank());
+        let mut app = WoolyApp::new_for_test(state, ThemeColors::DARK);
+        app.modal = Some(ModalDialog::DocStats);
+
+        // Hovering and dropping while modal is open must neither paint drop overlay nor open file.
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        input.hovered_files.push(egui::HoveredFile {
+            path: Some(file.clone()),
+            mime: "text/plain".to_string(),
+        });
+        input
+            .dropped_files
+            .push(Arc::new(TestDroppedFile(file.clone())));
+        let mut out = ctx.run_ui(input, |ui| app.render_ui(ui));
+        out.textures_delta.clear();
+        assert!(
+            !shapes_contain_text(&out.shapes, "Drop document to open"),
+            "drop overlay must be suppressed while a blocking modal is open"
+        );
+        assert!(
+            app.state.active_tab().doc.path.is_none(),
+            "dropped file must be ignored while modal is open"
+        );
+        assert!(
+            ctx.input(|i| i.raw.dropped_files.is_empty()),
+            "dropped files queue should be drained so stale drops don't replay after modal closes"
+        );
+
+        // Once modal closes, hovering paints the drop overlay and dropping opens the file cleanly.
+        app.modal = None;
+        let mut input_hover = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        input_hover.hovered_files.push(egui::HoveredFile {
+            path: Some(file.clone()),
+            mime: "text/plain".to_string(),
+        });
+        let mut out_hover = ctx.run_ui(input_hover, |ui| app.render_ui(ui));
+        out_hover.textures_delta.clear();
+        assert!(
+            shapes_contain_text(&out_hover.shapes, "Drop document to open"),
+            "drop overlay must paint when no modal is open"
+        );
+
+        let mut input2 = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        input2
+            .dropped_files
+            .push(Arc::new(TestDroppedFile(file.clone())));
+        let mut out2 = ctx.run_ui(input2, |ui| app.render_ui(ui));
+        out2.textures_delta.clear();
+        assert_eq!(app.state.active_tab().doc.path.as_deref(), Some(file.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

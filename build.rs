@@ -46,7 +46,24 @@ fn rasterize_ui_svg(
     render_svg_to_png(&svg, label, png_path, UI_ICON_PX, UI_ICON_MARGIN, options)
 }
 
+/// Embed `src/assets/icon.ico` so the `.exe` has a shell icon when pinned or when the app is not running.
+#[cfg(windows)]
+fn embed_windows_exe_icon() {
+    println!("cargo:rerun-if-changed=src/assets/icon.ico");
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon("src/assets/icon.ico");
+    if let Err(e) = res.compile() {
+        panic!(
+            "Windows resource compile failed: {e}\n\
+             Install the Windows SDK (rc.exe) or MinGW windres on PATH."
+        );
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    embed_windows_exe_icon();
+
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let ui_out = out.join("ui");
     fs::create_dir_all(&ui_out).expect("ui out dir");

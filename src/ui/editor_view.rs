@@ -1393,15 +1393,7 @@ pub fn show_ruler_with_offset(
     );
     painter.rect_filled(left_margin_rect, CornerRadius::ZERO, theme.bg_elevated);
     painter.rect_filled(right_margin_rect, CornerRadius::ZERO, theme.bg_elevated);
-    painter.rect_filled(
-        active_band,
-        CornerRadius::ZERO,
-        if theme.dark {
-            Color32::from_rgb(0x15, 0x15, 0x15)
-        } else {
-            Color32::from_rgb(0xfa, 0xfa, 0xfb)
-        },
-    );
+    painter.rect_filled(active_band, CornerRadius::ZERO, theme.bg_surface);
 
     // Subtle page span bounds.
     let bound_stroke = Stroke::new(1.0, theme.border_subtle);
@@ -3408,44 +3400,38 @@ fn paint_page_break_indicator(
 
 fn show_editor_context_menu(ui: &mut Ui, has_selection: bool) -> Option<EditorContextAction> {
     let mut chosen = None;
-    let menu_item = |ui: &mut Ui, label: &str, shortcut: &str, enabled: bool| -> bool {
-        let mut btn = egui::Button::new(label);
-        if !shortcut.is_empty() {
-            btn = btn.shortcut_text(shortcut);
+    ui.add_enabled_ui(has_selection, |ui| {
+        if wooly_ui::chrome::menu_item(ui, "Cut", "Ctrl+X") {
+            chosen = Some(EditorContextAction::Cut);
         }
-        ui.add_enabled(enabled, btn).clicked()
-    };
-
-    if menu_item(ui, "Cut", "Ctrl+X", has_selection) {
-        chosen = Some(EditorContextAction::Cut);
-    }
-    if menu_item(ui, "Copy", "Ctrl+C", has_selection) {
-        chosen = Some(EditorContextAction::Copy);
-    }
-    if menu_item(ui, "Paste", "Ctrl+V", true) {
+        if wooly_ui::chrome::menu_item(ui, "Copy", "Ctrl+C") {
+            chosen = Some(EditorContextAction::Copy);
+        }
+    });
+    if wooly_ui::chrome::menu_item(ui, "Paste", "Ctrl+V") {
         chosen = Some(EditorContextAction::Paste);
     }
-    if menu_item(ui, "Select All", "Ctrl+A", true) {
+    if wooly_ui::chrome::menu_item(ui, "Select All", "Ctrl+A") {
         chosen = Some(EditorContextAction::SelectAll);
     }
     ui.separator();
-    if menu_item(ui, "Bold", "Ctrl+B", true) {
+    if wooly_ui::chrome::menu_item(ui, "Bold", "Ctrl+B") {
         chosen = Some(EditorContextAction::Bold);
     }
-    if menu_item(ui, "Italic", "Ctrl+I", true) {
+    if wooly_ui::chrome::menu_item(ui, "Italic", "Ctrl+I") {
         chosen = Some(EditorContextAction::Italic);
     }
-    if menu_item(ui, "Underline", "Ctrl+U", true) {
+    if wooly_ui::chrome::menu_item(ui, "Underline", "Ctrl+U") {
         chosen = Some(EditorContextAction::Underline);
     }
-    if menu_item(ui, "Clear Formatting", "", true) {
+    if wooly_ui::chrome::menu_item(ui, "Clear Formatting", "Ctrl+\\") {
         chosen = Some(EditorContextAction::ClearFormatting);
     }
     ui.separator();
-    if menu_item(ui, "Insert Link…", "Ctrl+K", true) {
+    if wooly_ui::chrome::menu_item(ui, "Insert Link…", "Ctrl+K") {
         chosen = Some(EditorContextAction::InsertLink);
     }
-    if menu_item(ui, "Add Comment…", "", true) {
+    if wooly_ui::chrome::menu_item(ui, "Add Note…", "") {
         chosen = Some(EditorContextAction::AddComment);
     }
     chosen

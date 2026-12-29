@@ -341,7 +341,7 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
         menu_item(ui, "Code Block", "", TopBarAction::InsertCodeBlock, actions);
         menu_item(ui, "Callout", "", TopBarAction::InsertCallout, actions);
         ui.separator();
-        menu_item(ui, "Comment…", "", TopBarAction::AddCommentDialog, actions);
+        menu_item(ui, "Note…", "", TopBarAction::AddCommentDialog, actions);
     });
 
     ui.menu_button("Format", |ui| {
@@ -457,21 +457,6 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
                 TopBarAction::ToggleList(ListKind::Checklist { checked: false }),
                 actions,
             );
-            ui.separator();
-            menu_item(
-                ui,
-                "Increase Indent",
-                "Ctrl+]",
-                TopBarAction::IndentIncrease,
-                actions,
-            );
-            menu_item(
-                ui,
-                "Decrease Indent",
-                "Ctrl+[",
-                TopBarAction::IndentDecrease,
-                actions,
-            );
         });
         menu_item(ui, "Indent", "Ctrl+]", TopBarAction::IndentIncrease, actions);
         menu_item(ui, "Outdent", "Ctrl+[", TopBarAction::IndentDecrease, actions);
@@ -499,6 +484,11 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
     });
 
     ui.menu_button("View", |ui| {
+        menu_item(ui, "Zoom In", "Ctrl+=", TopBarAction::ZoomIn, actions);
+        menu_item(ui, "Zoom Out", "Ctrl+-", TopBarAction::ZoomOut, actions);
+        menu_item(ui, "Zoom 100%", "Ctrl+1", TopBarAction::Zoom100, actions);
+        menu_item(ui, "Fit to Width", "Ctrl+0", TopBarAction::ZoomFit, actions);
+        ui.separator();
         let view_mode = tab.doc.page_setup.view_mode;
         check_menu_item(
             ui,
@@ -529,7 +519,6 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
                 );
             }
         });
-        ui.separator();
         check_menu_item(
             ui,
             state.settings.show_ruler,
@@ -546,11 +535,6 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
             TopBarAction::ToggleFormattingMarks,
             actions,
         );
-        ui.separator();
-        menu_item(ui, "Zoom In", "Ctrl+=", TopBarAction::ZoomIn, actions);
-        menu_item(ui, "Zoom Out", "Ctrl+-", TopBarAction::ZoomOut, actions);
-        menu_item(ui, "Zoom 100%", "Ctrl+1", TopBarAction::Zoom100, actions);
-        menu_item(ui, "Fit to Width", "Ctrl+0", TopBarAction::ZoomFit, actions);
         ui.separator();
         check_menu_item(
             ui,
@@ -595,39 +579,28 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
             TopBarAction::ShowStatsDialog,
             actions,
         );
-        menu_item(
-            ui,
-            "Keyboard Shortcuts…",
-            "",
-            TopBarAction::ShowShortcutsDialog,
-            actions,
-        );
     });
 
     ui.menu_button("Settings", |ui| {
         if let Some(theme) = appearance_menu(ui, state.settings.color_theme) {
             actions.push(TopBarAction::SetColorTheme(theme));
         }
-        let mut md_shortcuts = state.settings.markdown_shortcuts;
-        if ui
-            .checkbox(&mut md_shortcuts, "Live Markdown Shortcuts")
-            .on_hover_text(
-                "Automatically convert #, -, 1., [], >, ---, and ``` into headings, lists, quotes, rules, and code blocks as you type.",
-            )
-            .changed()
-        {
-            actions.push(TopBarAction::SetMarkdownShortcuts(md_shortcuts));
-        }
-        let mut tab_zen_mode = state.settings.tab_zen_mode;
-        if ui
-            .checkbox(&mut tab_zen_mode, "Tab Toggles Zen Mode")
-            .on_hover_text(
-                "Press Tab to hide or restore both sidebars when not navigating a table or list.",
-            )
-            .changed()
-        {
-            actions.push(TopBarAction::SetTabZenMode(tab_zen_mode));
-        }
+        check_menu_item(
+            ui,
+            state.settings.markdown_shortcuts,
+            "Live Markdown Shortcuts",
+            "",
+            TopBarAction::SetMarkdownShortcuts(!state.settings.markdown_shortcuts),
+            actions,
+        );
+        check_menu_item(
+            ui,
+            state.settings.tab_zen_mode,
+            "Tab Toggles Zen Mode",
+            "",
+            TopBarAction::SetTabZenMode(!state.settings.tab_zen_mode),
+            actions,
+        );
         menu_item(
             ui,
             "Keyboard Shortcuts…",
@@ -635,15 +608,14 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
             TopBarAction::ShowShortcutsDialog,
             actions,
         );
-        let mut check_updates_on_launch = state.settings.check_updates_on_launch;
-        if ui
-            .checkbox(&mut check_updates_on_launch, "Check for Updates on Launch")
-            .changed()
-        {
-            actions.push(TopBarAction::SetCheckUpdatesOnLaunch(
-                check_updates_on_launch,
-            ));
-        }
+        check_menu_item(
+            ui,
+            state.settings.check_updates_on_launch,
+            "Check for Updates on Launch",
+            "",
+            TopBarAction::SetCheckUpdatesOnLaunch(!state.settings.check_updates_on_launch),
+            actions,
+        );
         menu_item(
             ui,
             "Check for Updates…",
@@ -1326,7 +1298,7 @@ pub fn show_secondary_toolbar(
                     theme,
                     UiIcon::Comment,
                     false,
-                    "Add comment…",
+                    "Add note…",
                 )
                 .clicked()
                 {
@@ -1425,17 +1397,23 @@ pub fn show_find_bar(
                 ui.spacing_mut().item_spacing.x = 4.0;
 
                 let toggle_glyph = if state.find.show_replace {
-                    "▾"
+                    "▼"
                 } else {
-                    "▸"
+                    "▶"
                 };
                 let toggle_tip = if state.find.show_replace {
                     "Hide replace"
                 } else {
                     "Show replace (Ctrl+H)"
                 };
-                if compact_text_toggle(ui, theme, toggle_glyph, state.find.show_replace, toggle_tip)
-                    .clicked()
+                if widgets::text_toggle_button_compact(
+                    ui,
+                    theme,
+                    toggle_glyph,
+                    state.find.show_replace,
+                    toggle_tip,
+                )
+                .clicked()
                 {
                     state.find.show_replace = !state.find.show_replace;
                 }
@@ -1507,8 +1485,14 @@ pub fn show_find_bar(
                 );
 
                 // Case sensitive toggle
-                if compact_text_toggle(ui, theme, "Aa", state.find.case_sensitive, "Match case")
-                    .clicked()
+                if widgets::text_toggle_button_compact(
+                    ui,
+                    theme,
+                    "Aa",
+                    state.find.case_sensitive,
+                    "Match case",
+                )
+                .clicked()
                 {
                     state.find.case_sensitive = !state.find.case_sensitive;
                     state.find.dirty = true;
@@ -1516,8 +1500,14 @@ pub fn show_find_bar(
                 }
 
                 // Whole word toggle
-                if compact_text_toggle(ui, theme, "W", state.find.whole_word, "Whole word")
-                    .clicked()
+                if widgets::text_toggle_button_compact(
+                    ui,
+                    theme,
+                    "W",
+                    state.find.whole_word,
+                    "Whole word",
+                )
+                .clicked()
                 {
                     state.find.whole_word = !state.find.whole_word;
                     state.find.dirty = true;
@@ -1829,63 +1819,6 @@ fn show_color_picker_popup(
             ui.close();
         }
     });
-}
-
-fn compact_text_toggle(
-    ui: &mut egui::Ui,
-    theme: &ThemeColors,
-    label: &str,
-    active: bool,
-    tooltip: &str,
-) -> egui::Response {
-    let enabled = ui.is_enabled();
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
-    let fill = if !enabled {
-        egui::Color32::TRANSPARENT
-    } else if active {
-        if theme.dark {
-            egui::Color32::from_rgb(0x2a, 0x2a, 0x2a)
-        } else {
-            egui::Color32::from_rgb(0xd4, 0xd4, 0xd8)
-        }
-    } else if response.hovered() {
-        theme.bg_hover
-    } else {
-        egui::Color32::TRANSPARENT
-    };
-    if fill != egui::Color32::TRANSPARENT {
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(6), fill);
-    }
-    if active && enabled {
-        ui.painter().rect_stroke(
-            rect,
-            egui::CornerRadius::same(6),
-            egui::Stroke::new(1.0, theme.border_strong),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let fg = if !enabled {
-        theme.text_muted
-    } else if active {
-        if theme.dark {
-            egui::Color32::WHITE
-        } else {
-            egui::Color32::from_rgb(0x09, 0x09, 0x0b)
-        }
-    } else if response.hovered() {
-        theme.text_primary
-    } else {
-        theme.text_secondary
-    };
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::monospace(11.0),
-        fg,
-    );
-    widgets::hover_tooltip(response, tooltip)
 }
 
 const WHEEL_POINTS_PER_STEP: f64 = 15.0;

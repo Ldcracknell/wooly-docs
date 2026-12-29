@@ -58,7 +58,7 @@ impl ExportFormat {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Wdoc => "Native Wooly Docs archive preserving all styles, images, comments, and page setup.",
+            Self::Wdoc => "Native Wooly Docs archive preserving all styles, images, notes, and page setup.",
             Self::Markdown => "Portable GitHub-Flavored Markdown with headings, lists, code fences, and tables.",
             Self::Docx => "Microsoft Word OOXML document compatible with Word, LibreOffice, and Google Docs.",
             Self::Html => "Self-contained HTML5 document with print-ready typography and embedded images.",

@@ -411,7 +411,7 @@ impl AppState {
         }
     }
 
-    /// Human-readable tab label (filename stem or `doc.title`), disambiguated when duplicates exist.
+    /// Human-readable tab label (filename with extension or `doc.title`), disambiguated when duplicates exist.
     pub fn tab_display_name(&self, id: u64) -> String {
         let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
             return "Untitled".to_string();
@@ -488,7 +488,7 @@ impl AppState {
             if rank <= 1 {
                 base
             } else {
-                format!("{base} ({rank})")
+                format!("{base} {rank}")
             }
         }
     }
@@ -595,13 +595,6 @@ fn is_blank_empty(doc: &Document) -> bool {
 
 fn raw_tab_base_name(doc: &Document) -> String {
     if let Some(path) = doc.path.as_deref() {
-        if let Some(stem) = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-        {
-            return stem.to_string();
-        }
         if let Some(name) = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -698,20 +691,33 @@ mod tests {
             "one two three",
         ));
         let id1 = state.active_tab().id;
-        assert_eq!(state.tab_display_name(id1), "notes");
+        assert_eq!(state.tab_display_name(id1), "notes.wdoc");
         assert_eq!(state.tab_tooltip(id1), "/work/notes.wdoc  —  3 words");
 
-        // Second file with same stem in a different parent folder -> parent/stem.
+        // Sibling file with same stem but different extension does NOT collide.
+        let id_md = state.add_tab(doc_with("Ignored", Some("/work/notes.md"), "markdown"));
+        assert_eq!(state.tab_display_name(id1), "notes.wdoc");
+        assert_eq!(state.tab_display_name(id_md), "notes.md");
+
+        // Second file with identical filename in a different parent folder -> parent/filename.
         let id2 = state.add_tab(doc_with("Ignored", Some("/personal/notes.wdoc"), "solo"));
-        assert_eq!(state.tab_display_name(id1), "work/notes");
-        assert_eq!(state.tab_display_name(id2), "personal/notes");
+        assert_eq!(state.tab_display_name(id1), "work/notes.wdoc");
+        assert_eq!(state.tab_display_name(id2), "personal/notes.wdoc");
         assert_eq!(state.tab_tooltip(id2), "/personal/notes.wdoc  —  1 word");
 
-        // Two untitled pathless tabs -> ordinal disambiguation.
+        // Colliding parent folder names fall back to full paths.
+        let p1 = state.add_tab(doc_with("Ignored", Some("/a/shared/draft.md"), "a"));
+        let p2 = state.add_tab(doc_with("Ignored", Some("/b/shared/draft.md"), "b"));
+        assert_eq!(state.tab_display_name(p1), "/a/shared/draft.md");
+        assert_eq!(state.tab_display_name(p2), "/b/shared/draft.md");
+
+        // Untitled pathless tabs -> "Untitled", "Untitled 2", "Untitled 3" (never "(2)").
         let u1 = state.add_tab(doc_with("Untitled", None, ""));
         let u2 = state.add_tab(doc_with("Untitled", None, ""));
+        let u3 = state.add_tab(doc_with("Untitled", None, ""));
         assert_eq!(state.tab_display_name(u1), "Untitled");
-        assert_eq!(state.tab_display_name(u2), "Untitled (2)");
+        assert_eq!(state.tab_display_name(u2), "Untitled 2");
+        assert_eq!(state.tab_display_name(u3), "Untitled 3");
     }
 
     #[test]
