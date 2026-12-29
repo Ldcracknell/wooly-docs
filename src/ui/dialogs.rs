@@ -1,5 +1,5 @@
 //! Modal dialogs backed by `wooly_ui::modal`: standard Wooly suite flows
-//! (Unsaved changes, Crash recovery, Overwrite confirm, Updates, Settings, Shortcuts, About, Alert)
+//! (Unsaved changes, Crash recovery, Overwrite confirm, Updates, Settings, Shortcuts, Alert)
 //! plus Wooly Docs document dialogs (Templates, Page setup, Export, Insert table/link, Add note, Stats).
 
 use super::theme::ThemeColors;
@@ -15,9 +15,9 @@ use crate::updater::UpdateInfo;
 use egui::{Align, CornerRadius, FontId, Frame, Key, Layout, RichText, Sense, Stroke, Ui, Vec2};
 use std::path::PathBuf;
 use wooly_ui::modal::{
-    self, AboutInfo, ConfirmAction, CrashRecoveryAction, CrashRecoveryItem, ModalConfig,
-    ModalWindowResult, ShortcutGroup, UnsavedChangesAction, UnsavedChangesPrompt,
-    UpdateDialogAction, UpdateDialogSummary, UpdateDialogView,
+    self, ConfirmAction, CrashRecoveryAction, CrashRecoveryItem, ModalConfig, ModalWindowResult,
+    ShortcutGroup, UnsavedChangesAction, UnsavedChangesPrompt, UpdateDialogAction,
+    UpdateDialogSummary, UpdateDialogView,
 };
 
 /// State of the in-app self-updater modal.
@@ -85,7 +85,6 @@ pub enum ModalDialog {
         pending: PendingOverwrite,
     },
     Update(UpdateDialogState),
-    About,
     Alert {
         title: String,
         message: String,
@@ -205,17 +204,6 @@ const SHORTCUT_GROUPS: &[ShortcutGroup<'_>] = &[
     },
 ];
 
-const ABOUT_INFO: AboutInfo<'_> = AboutInfo {
-    app_name: "Wooly Docs",
-    version: env!("CARGO_PKG_VERSION"),
-    tagline: "Native rich-text document editor in the Wooly Suite.",
-    description: "Fast, distraction-free writing with paginated and pageless layouts, embedded tables and images, live outline and statistics, and native export to .wdoc, Markdown, Word (.docx), HTML, and PDF.",
-    details: &[
-        ("Engine", "Rust · egui · wgpu"),
-        ("Formats", ".wdoc · .md · .docx · .html · .pdf · .txt"),
-    ],
-};
-
 fn modal_config(modal: &ModalDialog) -> ModalConfig<'static> {
     match modal {
         ModalDialog::NewFromTemplate { .. } => ModalConfig::blocking("New from template", 460.0),
@@ -247,7 +235,6 @@ fn modal_config(modal: &ModalDialog) -> ModalConfig<'static> {
             );
             ModalConfig::blocking("Updates", modal::WIDTH_UPDATE).blocks_escape(blocks_escape)
         }
-        ModalDialog::About => ModalConfig::blocking("About", modal::WIDTH_ABOUT),
         ModalDialog::Alert { .. } => ModalConfig::blocking("Alert", modal::WIDTH_ALERT),
     }
 }
@@ -319,13 +306,6 @@ pub fn show_modal_dialog(
             ModalDialog::Update(update_state) => {
                 show_update_dialog(ui, update_state, theme, just_opened)
             }
-            ModalDialog::About => {
-                if modal::show_about_body(ui, theme, &ABOUT_INFO, just_opened) {
-                    DialogOutcome::Close
-                } else {
-                    DialogOutcome::None
-                }
-            }
             ModalDialog::Alert { title, message } => {
                 if modal::show_alert_body(ui, theme, title, message, just_opened) {
                     DialogOutcome::Close
@@ -377,6 +357,7 @@ fn show_settings(
         theme,
         state.settings.color_theme,
         state.settings.check_updates_on_launch,
+        env!("CARGO_PKG_VERSION"),
         just_opened,
         |ui, theme| {
             modal::settings_section_heading(ui, theme, "EDITOR");

@@ -129,7 +129,6 @@ pub enum TopBarAction {
     ShowStatsDialog,
     ShowSettingsDialog,
     ShowShortcutsDialog,
-    ShowAboutDialog,
 }
 
 pub fn show_tab_strip(
@@ -593,13 +592,6 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
         "Keyboard Shortcuts…",
         "",
         TopBarAction::ShowShortcutsDialog,
-        actions,
-    );
-    menu_item(
-        ui,
-        "About Wooly Docs…",
-        "",
-        TopBarAction::ShowAboutDialog,
         actions,
     );
 }
@@ -2029,7 +2021,7 @@ mod tests {
         );
         assert!(harness.query_by_label_contains("Settings…").is_some());
         assert!(harness.query_by_label("Keyboard Shortcuts…").is_some());
-        assert!(harness.query_by_label("About Wooly Docs…").is_some());
+        assert!(harness.query_by_label("About Wooly Docs…").is_none());
 
         // File -> New from Template consolidates templates + Browse Templates…
         harness.get_by_label("File").hover();

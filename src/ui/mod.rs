@@ -1465,9 +1465,6 @@ impl WoolyApp {
             TopBarAction::ShowShortcutsDialog => {
                 self.modal = Some(ModalDialog::Shortcuts);
             }
-            TopBarAction::ShowAboutDialog => {
-                self.modal = Some(ModalDialog::About);
-            }
         }
     }
 
@@ -3722,6 +3719,7 @@ mod tests {
         harness.event(key_press(egui::Key::Comma, egui::Modifiers::COMMAND));
         harness.run_steps(2);
         assert!(matches!(harness.state().modal, Some(ModalDialog::Settings)));
+        harness.get_by_label(&format!("v{}", env!("CARGO_PKG_VERSION")));
         harness.get_by_label("Check for Updates…").click();
         harness.run_steps(2);
         assert!(matches!(
