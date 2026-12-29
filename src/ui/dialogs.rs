@@ -1,5 +1,5 @@
 //! Modal dialogs backed by `wooly_ui::modal`: standard Wooly suite flows
-//! (Unsaved changes, Crash recovery, Overwrite confirm, Updates, Shortcuts, About, Alert)
+//! (Unsaved changes, Crash recovery, Overwrite confirm, Updates, Settings, Shortcuts, About, Alert)
 //! plus Wooly Docs document dialogs (Templates, Page setup, Export, Insert table/link, Add note, Stats).
 
 use super::theme::ThemeColors;
@@ -9,6 +9,7 @@ use crate::document::io::ExportFormat;
 use crate::document::templates::DocTemplate;
 use crate::document::{PageOrientation, PageSetup, PageSize, PaperTheme, ViewMode};
 use crate::recovery::RecoveryEntry;
+use crate::settings::ColorTheme;
 use crate::state::AppState;
 use crate::updater::UpdateInfo;
 use egui::{Align, CornerRadius, FontId, Frame, Key, Layout, RichText, Sense, Stroke, Ui, Vec2};
@@ -70,6 +71,7 @@ pub enum ModalDialog {
         focus_requested: bool,
     },
     DocStats,
+    Settings,
     Shortcuts,
     UnsavedChanges {
         tab_queue: Vec<u64>,
@@ -133,6 +135,14 @@ pub enum DialogOutcome {
     },
     DownloadUpdate(UpdateInfo),
     OpenUrl(String),
+    SettingsUpdated {
+        theme: Option<ColorTheme>,
+        markdown_shortcuts: Option<bool>,
+        tab_zen_mode: Option<bool>,
+        check_updates_on_launch: Option<bool>,
+        check_for_updates: bool,
+        closed: bool,
+    },
 }
 
 const SHORTCUT_GROUPS: &[ShortcutGroup<'_>] = &[
@@ -145,6 +155,7 @@ const SHORTCUT_GROUPS: &[ShortcutGroup<'_>] = &[
             ("Export… / Export PDF", "Ctrl+E / Ctrl+P"),
             ("Close / Reopen tab", "Ctrl+W / Ctrl+Shift+T"),
             ("Next / Previous tab", "Ctrl+Tab / Ctrl+Shift+Tab"),
+            ("Settings", "Ctrl+,"),
             ("Quit", "Ctrl+Q"),
         ],
     },
@@ -214,6 +225,7 @@ fn modal_config(modal: &ModalDialog) -> ModalConfig<'static> {
         ModalDialog::InsertLink { .. } => ModalConfig::blocking("Insert link", 400.0),
         ModalDialog::AddComment { .. } => ModalConfig::blocking("Add note", 400.0),
         ModalDialog::DocStats => ModalConfig::blocking("Document statistics", 380.0),
+        ModalDialog::Settings => ModalConfig::blocking("Settings", modal::WIDTH_SETTINGS),
         ModalDialog::Shortcuts => ModalConfig::blocking("Keyboard shortcuts", modal::WIDTH_SHORTCUTS),
         ModalDialog::UnsavedChanges { .. } => {
             ModalConfig::blocking("Unsaved changes", modal::WIDTH_UNSAVED_CHANGES)
@@ -273,6 +285,7 @@ pub fn show_modal_dialog(
                 focus_requested,
             } => show_add_comment(ui, ctx, quote, text, focus_requested, theme, just_opened),
             ModalDialog::DocStats => show_doc_stats(ui, ctx, state, theme, just_opened),
+            ModalDialog::Settings => show_settings(ui, state, theme, just_opened),
             ModalDialog::Shortcuts => {
                 if modal::show_shortcuts_dialog_body(
                     ui,
@@ -330,11 +343,81 @@ pub fn show_modal_dialog(
             _ => DialogOutcome::Close,
         },
         ModalWindowResult::Body(outcome) => {
-            if !matches!(outcome, DialogOutcome::None | DialogOutcome::OpenUrl(_)) {
+            let closes_modal = !matches!(
+                outcome,
+                DialogOutcome::None
+                    | DialogOutcome::OpenUrl(_)
+                    | DialogOutcome::SettingsUpdated {
+                        closed: false,
+                        check_for_updates: false,
+                        ..
+                    }
+            );
+            if closes_modal {
                 modal::reset_modal_open_state(ctx, config.id);
             }
             outcome
         }
+    }
+}
+
+fn show_settings(
+    ui: &mut Ui,
+    state: &AppState,
+    theme: &ThemeColors,
+    just_opened: bool,
+) -> DialogOutcome {
+    let mut md_shortcuts = state.settings.markdown_shortcuts;
+    let mut tab_zen = state.settings.tab_zen_mode;
+    let mut md_changed = None;
+    let mut tab_zen_changed = None;
+
+    let res = modal::show_settings_body(
+        ui,
+        theme,
+        state.settings.color_theme,
+        state.settings.check_updates_on_launch,
+        just_opened,
+        |ui, theme| {
+            modal::settings_section_heading(ui, theme, "EDITOR");
+            if modal::settings_toggle_row(
+                ui,
+                theme,
+                &mut md_shortcuts,
+                "Live Markdown shortcuts",
+                Some("Convert #, *, and lists while typing"),
+            ) {
+                md_changed = Some(md_shortcuts);
+            }
+            if modal::settings_toggle_row(
+                ui,
+                theme,
+                &mut tab_zen,
+                "Tab toggles Zen mode",
+                Some("Press Tab outside text edits to hide sidebars"),
+            ) {
+                tab_zen_changed = Some(tab_zen);
+            }
+        },
+    );
+
+    if res.theme.is_some()
+        || md_changed.is_some()
+        || tab_zen_changed.is_some()
+        || res.check_updates_on_launch.is_some()
+        || res.check_for_updates
+        || res.closed
+    {
+        DialogOutcome::SettingsUpdated {
+            theme: res.theme,
+            markdown_shortcuts: md_changed,
+            tab_zen_mode: tab_zen_changed,
+            check_updates_on_launch: res.check_updates_on_launch,
+            check_for_updates: res.check_for_updates,
+            closed: res.closed,
+        }
+    } else {
+        DialogOutcome::None
     }
 }
 
@@ -1632,5 +1715,33 @@ mod tests {
             h.step();
             assert!(matches!(h.state().last_outcome, DialogOutcome::Close));
         }
+    }
+
+    #[test]
+    fn shortcuts_reference_includes_settings_shortcut_and_settings_dialog_escapes() {
+        assert!(
+            SHORTCUT_GROUPS
+                .iter()
+                .flat_map(|g| g.items.iter())
+                .any(|&(action, keys)| action == "Settings" && keys == "Ctrl+,"),
+            "Keyboard shortcuts reference must list Settings (Ctrl+,)"
+        );
+
+        let mut harness = build_dialog_harness(ModalDialog::Settings);
+        harness.step();
+        harness.step();
+
+        assert!(harness.query_by_label("Live Markdown shortcuts").is_some());
+        assert!(harness.query_by_label("Tab toggles Zen mode").is_some());
+        assert!(harness.query_by_label("Check for updates on launch").is_some());
+        assert!(harness.query_by_label("Check for Updates…").is_some());
+        assert!(harness.query_by_label("Done").is_some());
+
+        harness.event(escape_event());
+        harness.step();
+        assert!(matches!(
+            harness.state().last_outcome,
+            DialogOutcome::Close
+        ));
     }
 }

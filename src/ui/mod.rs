@@ -145,7 +145,7 @@ impl WoolyApp {
         }
 
         if app.state.settings.check_updates_on_launch {
-            app.spawn_check_updates(cc.egui_ctx.clone(), true);
+            app.start_update_check(&cc.egui_ctx, true);
         }
 
         app
@@ -194,6 +194,14 @@ impl WoolyApp {
         });
     }
 
+    fn start_update_check(&mut self, ctx: &egui::Context, silent: bool) {
+        if !silent {
+            wooly_ui::modal::reset_modal_open_state(ctx, "Updates");
+            self.modal = Some(ModalDialog::Update(UpdateDialogState::Checking));
+        }
+        self.spawn_check_updates(ctx.clone(), silent);
+    }
+
     fn spawn_check_updates(&mut self, ctx: egui::Context, silent: bool) {
         if self.update_in_flight {
             if !silent {
@@ -203,18 +211,25 @@ impl WoolyApp {
         }
         self.update_in_flight = true;
         self.pending_manual_update_check = false;
-        let tx = self.update_tx.clone();
-        std::thread::spawn(move || {
-            let result = match updater::check_for_update() {
-                Ok(Some(check)) => Ok(check),
-                Ok(None) => Err(
-                    "No compatible update package is available for this platform.".to_string(),
-                ),
-                Err(err) => Err(format!("{err:#}")),
-            };
-            let _ = tx.send(UpdateWorkerEvent::CheckDone { result, silent });
-            ctx.request_repaint();
-        });
+        #[cfg(not(test))]
+        {
+            let tx = self.update_tx.clone();
+            std::thread::spawn(move || {
+                let result = match updater::check_for_update() {
+                    Ok(Some(check)) => Ok(check),
+                    Ok(None) => Err(
+                        "No compatible update package is available for this platform.".to_string(),
+                    ),
+                    Err(err) => Err(format!("{err:#}")),
+                };
+                let _ = tx.send(UpdateWorkerEvent::CheckDone { result, silent });
+                ctx.request_repaint();
+            });
+        }
+        #[cfg(test)]
+        {
+            let _ = ctx;
+        }
     }
 
     fn begin_update_download(&mut self, ctx: &egui::Context, info: UpdateInfo) {
@@ -1444,34 +1459,14 @@ impl WoolyApp {
             TopBarAction::ShowStatsDialog => {
                 self.modal = Some(ModalDialog::DocStats);
             }
+            TopBarAction::ShowSettingsDialog => {
+                self.modal = Some(ModalDialog::Settings);
+            }
             TopBarAction::ShowShortcutsDialog => {
                 self.modal = Some(ModalDialog::Shortcuts);
             }
             TopBarAction::ShowAboutDialog => {
                 self.modal = Some(ModalDialog::About);
-            }
-            TopBarAction::SetColorTheme(ct) => {
-                self.state.settings.color_theme = ct;
-                self.theme = resolve_theme(ctx, ct);
-                apply_theme(ctx, &self.theme);
-                self.theme_applied = true;
-                self.persist_settings();
-            }
-            TopBarAction::SetMarkdownShortcuts(enabled) => {
-                self.state.settings.markdown_shortcuts = enabled;
-                self.persist_settings();
-            }
-            TopBarAction::SetTabZenMode(enabled) => {
-                self.state.settings.tab_zen_mode = enabled;
-                self.persist_settings();
-            }
-            TopBarAction::SetCheckUpdatesOnLaunch(enabled) => {
-                self.state.settings.check_updates_on_launch = enabled;
-                self.persist_settings();
-            }
-            TopBarAction::CheckUpdates => {
-                self.modal = Some(ModalDialog::Update(UpdateDialogState::Checking));
-                self.spawn_check_updates(ctx.clone(), false);
             }
         }
     }
@@ -1988,6 +1983,48 @@ impl WoolyApp {
             DialogOutcome::OpenUrl(url) => {
                 updater::open_https_url(&url);
             }
+            DialogOutcome::SettingsUpdated {
+                theme,
+                markdown_shortcuts,
+                tab_zen_mode,
+                check_updates_on_launch,
+                check_for_updates,
+                closed,
+            } => {
+                let mut dirty = false;
+                if let Some(ct) = theme {
+                    self.state.settings.color_theme = ct;
+                    self.theme = resolve_theme(ctx, ct);
+                    apply_theme(ctx, &self.theme);
+                    self.theme_applied = true;
+                    dirty = true;
+                }
+                if let Some(enabled) = markdown_shortcuts {
+                    self.state.settings.markdown_shortcuts = enabled;
+                    dirty = true;
+                }
+                if let Some(enabled) = tab_zen_mode {
+                    self.state.settings.tab_zen_mode = enabled;
+                    dirty = true;
+                }
+                if let Some(enabled) = check_updates_on_launch {
+                    self.state.settings.check_updates_on_launch = enabled;
+                    dirty = true;
+                }
+                if dirty {
+                    self.persist_settings();
+                }
+                if check_for_updates {
+                    self.start_update_check(ctx, false);
+                } else if closed {
+                    self.modal = None;
+                    if !self.pending_recovery.is_empty() {
+                        self.show_crash_recovery_modal();
+                    } else {
+                        self.focus_editor(ctx);
+                    }
+                }
+            }
         }
     }
 
@@ -2054,6 +2091,8 @@ impl WoolyApp {
             actions.push(TopBarAction::CloseTab(self.state.active_tab().id));
         } else if consume(cmd_shift, egui::Key::T) {
             actions.push(TopBarAction::ReopenClosedTab);
+        } else if consume(cmd, egui::Key::Comma) {
+            actions.push(TopBarAction::ShowSettingsDialog);
         } else if consume(cmd, egui::Key::Q) {
             actions.push(TopBarAction::Quit);
         } else if consume(cmd, egui::Key::F) {
@@ -3621,5 +3660,106 @@ mod tests {
         assert_eq!(app.state.active_tab().doc.path.as_deref(), Some(file.as_path()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_comma_opens_settings_modal_updates_preferences_and_triggers_update_check() {
+        let _guard = VISUAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use egui_kittest::kittest::Queryable;
+
+        let mut state = AppState::new_with_doc(Document::new_blank());
+        state.settings.color_theme = ColorTheme::Dark;
+        state.settings.markdown_shortcuts = true;
+        state.settings.tab_zen_mode = true;
+        state.settings.check_updates_on_launch = true;
+        let app = WoolyApp::new_for_test(state, ThemeColors::DARK);
+        let mut harness = harness_for(app);
+        harness.step();
+
+        // Ctrl+, must not open Settings while another blocking modal is active.
+        harness.state_mut().modal = Some(ModalDialog::DocStats);
+        harness.step();
+        harness.event(key_press(egui::Key::Comma, egui::Modifiers::COMMAND));
+        harness.step();
+        assert!(matches!(harness.state().modal, Some(ModalDialog::DocStats)));
+
+        // Close DocStats and open Settings via Ctrl+,.
+        harness.state_mut().modal = None;
+        harness.step();
+        harness.event(key_press(egui::Key::Comma, egui::Modifiers::COMMAND));
+        harness.run_steps(2);
+        assert!(matches!(harness.state().modal, Some(ModalDialog::Settings)));
+
+        // Switching Appearance updates settings and applies the resolved theme live.
+        harness.get_by_label("Light").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().state.settings.color_theme, ColorTheme::Light);
+        assert!(!harness.state().theme.dark);
+        assert!(matches!(harness.state().modal, Some(ModalDialog::Settings)));
+
+        // Toggling Live Markdown shortcuts, Tab toggles Zen mode, and Check for updates on launch.
+        harness.get_by_label("Live Markdown shortcuts").click();
+        harness.run_steps(2);
+        assert!(!harness.state().state.settings.markdown_shortcuts);
+        assert!(matches!(harness.state().modal, Some(ModalDialog::Settings)));
+
+        harness.get_by_label("Tab toggles Zen mode").click();
+        harness.run_steps(2);
+        assert!(!harness.state().state.settings.tab_zen_mode);
+        assert!(matches!(harness.state().modal, Some(ModalDialog::Settings)));
+
+        harness.get_by_label("Check for updates on launch").click();
+        harness.run_steps(2);
+        assert!(!harness.state().state.settings.check_updates_on_launch);
+        assert!(matches!(harness.state().modal, Some(ModalDialog::Settings)));
+
+        // Clicking Done closes Settings cleanly.
+        harness.get_by_label("Done").click();
+        harness.run_steps(2);
+        assert!(harness.state().modal.is_none());
+
+        // Re-open with Ctrl+, and click "Check for Updates…" -> closes Settings and starts update check.
+        harness.event(key_press(egui::Key::Comma, egui::Modifiers::COMMAND));
+        harness.run_steps(2);
+        assert!(matches!(harness.state().modal, Some(ModalDialog::Settings)));
+        harness.get_by_label("Check for Updates…").click();
+        harness.run_steps(2);
+        assert!(matches!(
+            harness.state().modal,
+            Some(ModalDialog::Update(UpdateDialogState::Checking))
+        ));
+        assert!(harness.state().update_in_flight);
+    }
+
+    #[test]
+    fn renders_view_menu_and_settings_modal_screenshots() {
+        let _guard = VISUAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use egui_kittest::kittest::Queryable;
+
+        let dir = screenshot_dir();
+        let mut state = AppState::new();
+        state.settings.color_theme = ColorTheme::Dark;
+        let app = WoolyApp::new_for_test(state, ThemeColors::DARK);
+        let mut harness = harness_for(app);
+        harness.run_steps(2);
+
+        // 1. Hamburger menu -> View submenu open
+        harness.get_by_label("Menu").click();
+        harness.run_steps(3);
+        harness.get_by_label("View").hover();
+        harness.run_steps(3);
+        let view_img = harness.render().unwrap();
+        assert_non_blank(&view_img);
+        view_img.save(dir.join("docs_view_menu.png")).unwrap();
+
+        // 2. Settings modal open via Settings… menu item
+        harness.get_by_label_contains("Settings…").click();
+        harness.run_steps(3);
+        assert!(matches!(harness.state().modal, Some(ModalDialog::Settings)));
+        let settings_img = harness.render().unwrap();
+        assert_non_blank(&settings_img);
+        settings_img
+            .save(dir.join("docs_settings_modal.png"))
+            .unwrap();
     }
 }

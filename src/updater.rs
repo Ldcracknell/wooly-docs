@@ -23,6 +23,7 @@ pub fn config() -> UpdateConfig {
 }
 
 /// Query GitHub Releases for a newer verified Wooly Docs package.
+#[cfg_attr(test, allow(dead_code))]
 pub fn check_for_update() -> Result<Option<UpdateCheckResult>> {
     wooly_updater::check_for_update(&config())
 }

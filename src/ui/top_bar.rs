@@ -9,11 +9,10 @@ use crate::document::templates::DocTemplate;
 use crate::document::{
     Block, BlockStyle, ListKind, PaperTheme, ParagraphBlock, Rgba, TextAlign, ViewMode,
 };
-use crate::settings::ColorTheme;
 use crate::state::{AppState, TabDoc};
 use std::path::PathBuf;
 use wooly_ui::chrome::{
-    appearance_menu, cached_galley, cached_keyed_galley, check_menu_item as suite_check_menu_item,
+    cached_galley, cached_keyed_galley, check_menu_item as suite_check_menu_item,
     horizontal_toolbar_scroll, menu_item as suite_menu_item, recent_files_menu,
     show_tab_strip as suite_show_tab_strip, RecentFilesAction, TabStripAction, TabStripEntry,
     TabStripIcons,
@@ -126,15 +125,11 @@ pub enum TopBarAction {
     ToggleRuler,
     ToggleFormattingMarks,
 
-    // Tools / Settings
+    // App / Dialogs
     ShowStatsDialog,
+    ShowSettingsDialog,
     ShowShortcutsDialog,
     ShowAboutDialog,
-    SetColorTheme(ColorTheme),
-    SetMarkdownShortcuts(bool),
-    SetTabZenMode(bool),
-    SetCheckUpdatesOnLaunch(bool),
-    CheckUpdates,
 }
 
 pub fn show_tab_strip(
@@ -212,14 +207,7 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
 
     ui.menu_button("File", |ui| {
         menu_item(ui, "New", "Ctrl+N", TopBarAction::NewBlankTab, actions);
-        menu_item(
-            ui,
-            "New from Template…",
-            "Ctrl+Shift+N",
-            TopBarAction::NewFromTemplateDialog,
-            actions,
-        );
-        ui.menu_button("Templates", |ui| {
+        ui.menu_button("New from Template", |ui| {
             for tmpl in DocTemplate::ALL {
                 menu_item(
                     ui,
@@ -229,6 +217,14 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
                     actions,
                 );
             }
+            ui.separator();
+            menu_item(
+                ui,
+                "Browse Templates…",
+                "Ctrl+Shift+N",
+                TopBarAction::NewFromTemplateDialog,
+                actions,
+            );
         });
         menu_item(ui, "Open…", "Ctrl+O", TopBarAction::Open, actions);
         if let Some(recent_action) = recent_files_menu(ui, &state.settings.recent_files) {
@@ -254,6 +250,7 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
             TopBarAction::QuickExportPdf,
             actions,
         );
+        ui.separator();
         menu_item(
             ui,
             "Page Setup…",
@@ -345,7 +342,66 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
     });
 
     ui.menu_button("Format", |ui| {
-        ui.menu_button("Style", |ui| {
+        ui.menu_button("Text", |ui| {
+            check_menu_item(
+                ui,
+                eff.bold,
+                "Bold",
+                "Ctrl+B",
+                TopBarAction::ApplyFormat(FormatOp::ToggleBold),
+                actions,
+            );
+            check_menu_item(
+                ui,
+                eff.italic,
+                "Italic",
+                "Ctrl+I",
+                TopBarAction::ApplyFormat(FormatOp::ToggleItalic),
+                actions,
+            );
+            check_menu_item(
+                ui,
+                eff.underline,
+                "Underline",
+                "Ctrl+U",
+                TopBarAction::ApplyFormat(FormatOp::ToggleUnderline),
+                actions,
+            );
+            check_menu_item(
+                ui,
+                eff.strikethrough,
+                "Strikethrough",
+                "Ctrl+Shift+X",
+                TopBarAction::ApplyFormat(FormatOp::ToggleStrikethrough),
+                actions,
+            );
+            check_menu_item(
+                ui,
+                eff.code,
+                "Inline Code",
+                "Ctrl+`",
+                TopBarAction::ApplyFormat(FormatOp::ToggleCode),
+                actions,
+            );
+            ui.separator();
+            check_menu_item(
+                ui,
+                eff.superscript,
+                "Superscript",
+                "",
+                TopBarAction::ApplyFormat(FormatOp::ToggleSuperscript),
+                actions,
+            );
+            check_menu_item(
+                ui,
+                eff.subscript,
+                "Subscript",
+                "",
+                TopBarAction::ApplyFormat(FormatOp::ToggleSubscript),
+                actions,
+            );
+        });
+        ui.menu_button("Paragraph Style", |ui| {
             for style in BlockStyle::ALL {
                 check_menu_item(
                     ui,
@@ -357,64 +413,6 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
                 );
             }
         });
-        ui.separator();
-        check_menu_item(
-            ui,
-            eff.bold,
-            "Bold",
-            "Ctrl+B",
-            TopBarAction::ApplyFormat(FormatOp::ToggleBold),
-            actions,
-        );
-        check_menu_item(
-            ui,
-            eff.italic,
-            "Italic",
-            "Ctrl+I",
-            TopBarAction::ApplyFormat(FormatOp::ToggleItalic),
-            actions,
-        );
-        check_menu_item(
-            ui,
-            eff.underline,
-            "Underline",
-            "Ctrl+U",
-            TopBarAction::ApplyFormat(FormatOp::ToggleUnderline),
-            actions,
-        );
-        check_menu_item(
-            ui,
-            eff.strikethrough,
-            "Strikethrough",
-            "Ctrl+Shift+X",
-            TopBarAction::ApplyFormat(FormatOp::ToggleStrikethrough),
-            actions,
-        );
-        check_menu_item(
-            ui,
-            eff.code,
-            "Inline Code",
-            "Ctrl+`",
-            TopBarAction::ApplyFormat(FormatOp::ToggleCode),
-            actions,
-        );
-        check_menu_item(
-            ui,
-            eff.superscript,
-            "Superscript",
-            "",
-            TopBarAction::ApplyFormat(FormatOp::ToggleSuperscript),
-            actions,
-        );
-        check_menu_item(
-            ui,
-            eff.subscript,
-            "Subscript",
-            "",
-            TopBarAction::ApplyFormat(FormatOp::ToggleSubscript),
-            actions,
-        );
-        ui.separator();
         ui.menu_button("Align", |ui| {
             for align in [
                 TextAlign::Left,
@@ -458,8 +456,6 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
                 actions,
             );
         });
-        menu_item(ui, "Indent", "Ctrl+]", TopBarAction::IndentIncrease, actions);
-        menu_item(ui, "Outdent", "Ctrl+[", TopBarAction::IndentDecrease, actions);
         ui.menu_button("Line Spacing", |ui| {
             for &spacing in LINE_SPACING_OPTIONS {
                 let label = format_line_spacing(spacing);
@@ -473,6 +469,9 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
                 );
             }
         });
+        ui.separator();
+        menu_item(ui, "Indent", "Ctrl+]", TopBarAction::IndentIncrease, actions);
+        menu_item(ui, "Outdent", "Ctrl+[", TopBarAction::IndentDecrease, actions);
         ui.separator();
         menu_item(
             ui,
@@ -489,30 +488,32 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
         menu_item(ui, "Zoom 100%", "Ctrl+1", TopBarAction::Zoom100, actions);
         menu_item(ui, "Fit to Width", "Ctrl+0", TopBarAction::ZoomFit, actions);
         ui.separator();
-        let view_mode = tab.doc.page_setup.view_mode;
-        check_menu_item(
-            ui,
-            view_mode == ViewMode::Paginated,
-            "Paginated",
-            "",
-            TopBarAction::SetViewMode(ViewMode::Paginated),
-            actions,
-        );
-        check_menu_item(
-            ui,
-            view_mode == ViewMode::Pageless,
-            "Pageless",
-            "",
-            TopBarAction::SetViewMode(ViewMode::Pageless),
-            actions,
-        );
-        ui.menu_button("Paper Appearance", |ui| {
+        ui.menu_button("Page Layout", |ui| {
+            let view_mode = tab.doc.page_setup.view_mode;
+            check_menu_item(
+                ui,
+                view_mode == ViewMode::Paginated,
+                "Paginated",
+                "",
+                TopBarAction::SetViewMode(ViewMode::Paginated),
+                actions,
+            );
+            check_menu_item(
+                ui,
+                view_mode == ViewMode::Pageless,
+                "Pageless",
+                "",
+                TopBarAction::SetViewMode(ViewMode::Pageless),
+                actions,
+            );
+            ui.separator();
             let current_paper = tab.doc.page_setup.paper_theme;
             for paper in PaperTheme::ALL {
+                let label = format!("Paper: {}", paper.label());
                 check_menu_item(
                     ui,
                     current_paper == paper,
-                    paper.label(),
+                    &label,
                     "",
                     TopBarAction::SetPaperTheme(paper),
                     actions,
@@ -556,7 +557,7 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
         check_menu_item(
             ui,
             zen_active,
-            "Zen Mode (Hide Sidebars)",
+            "Zen Mode",
             "Tab",
             TopBarAction::ToggleZenMode,
             actions,
@@ -569,69 +570,38 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
             TopBarAction::ToggleFocusMode,
             actions,
         );
-    });
-
-    ui.menu_button("Tools", |ui| {
+        ui.separator();
         menu_item(
             ui,
-            "Word Count & Statistics…",
+            "Word Count…",
             "Ctrl+Shift+C",
             TopBarAction::ShowStatsDialog,
             actions,
         );
     });
 
-    ui.menu_button("Settings", |ui| {
-        if let Some(theme) = appearance_menu(ui, state.settings.color_theme) {
-            actions.push(TopBarAction::SetColorTheme(theme));
-        }
-        check_menu_item(
-            ui,
-            state.settings.markdown_shortcuts,
-            "Live Markdown Shortcuts",
-            "",
-            TopBarAction::SetMarkdownShortcuts(!state.settings.markdown_shortcuts),
-            actions,
-        );
-        check_menu_item(
-            ui,
-            state.settings.tab_zen_mode,
-            "Tab Toggles Zen Mode",
-            "",
-            TopBarAction::SetTabZenMode(!state.settings.tab_zen_mode),
-            actions,
-        );
-        menu_item(
-            ui,
-            "Keyboard Shortcuts…",
-            "",
-            TopBarAction::ShowShortcutsDialog,
-            actions,
-        );
-        check_menu_item(
-            ui,
-            state.settings.check_updates_on_launch,
-            "Check for Updates on Launch",
-            "",
-            TopBarAction::SetCheckUpdatesOnLaunch(!state.settings.check_updates_on_launch),
-            actions,
-        );
-        menu_item(
-            ui,
-            "Check for Updates…",
-            "",
-            TopBarAction::CheckUpdates,
-            actions,
-        );
-        ui.separator();
-        menu_item(
-            ui,
-            "About Wooly Docs…",
-            "",
-            TopBarAction::ShowAboutDialog,
-            actions,
-        );
-    });
+    ui.separator();
+    menu_item(
+        ui,
+        "Settings…",
+        "Ctrl+,",
+        TopBarAction::ShowSettingsDialog,
+        actions,
+    );
+    menu_item(
+        ui,
+        "Keyboard Shortcuts…",
+        "",
+        TopBarAction::ShowShortcutsDialog,
+        actions,
+    );
+    menu_item(
+        ui,
+        "About Wooly Docs…",
+        "",
+        TopBarAction::ShowAboutDialog,
+        actions,
+    );
 }
 
 fn check_menu_item(
@@ -1987,5 +1957,181 @@ mod tests {
         assert_eq!(format_line_spacing(2.0), "2.0");
         assert_eq!(format_pt_size(20.0), "20pt");
         assert_eq!(format_pt_size(11.5), "11.5pt");
+    }
+
+    #[test]
+    fn app_menu_structure_consolidates_items_and_keeps_submenus_compact() {
+        use crate::assets_embed::install_fonts;
+        use crate::ui::apply_theme;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use egui_kittest::Harness;
+
+        struct MenuTestState {
+            state: AppState,
+            atlas: IconAtlas,
+            actions: Vec<TopBarAction>,
+        }
+
+        let mut app_state = AppState::new_with_doc(Document::new_blank());
+        app_state.settings.color_theme = crate::settings::ColorTheme::Dark;
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(900.0, 600.0))
+            .with_accessibility_check(false)
+            .with_max_steps(8)
+            .with_context_setup(|ctx| {
+                install_fonts(ctx);
+                apply_theme(ctx, &ThemeColors::DARK);
+            })
+            .build_ui_state(
+                |ui, st| {
+                    egui::Panel::top("test_menu_tab_strip")
+                        .exact_size(TOP_BAR_HEIGHT)
+                        .frame(widgets::panel_frame(
+                            &ThemeColors::DARK,
+                            egui::Margin::symmetric(8, 5),
+                        ))
+                        .show(ui, |ui| {
+                            show_tab_strip(
+                                ui,
+                                &st.state,
+                                &mut st.atlas,
+                                &ThemeColors::DARK,
+                                &mut st.actions,
+                            );
+                        });
+                },
+                MenuTestState {
+                    state: app_state,
+                    atlas: IconAtlas::new(),
+                    actions: Vec::new(),
+                },
+            );
+        harness.step();
+
+        // Open hamburger menu
+        harness.get_by_label("Menu").click();
+        harness.run_steps(3);
+
+        // Top-level structure: File, Edit, Insert, Format, View + bottom section; NO Tools / Settings submenu
+        assert!(harness.query_by_label("File").is_some());
+        assert!(harness.query_by_label("Edit").is_some());
+        assert!(harness.query_by_label("Insert").is_some());
+        assert!(harness.query_by_label("Format").is_some());
+        assert!(harness.query_by_label("View").is_some());
+        assert!(
+            harness.query_by_label("Tools").is_none(),
+            "single-item Tools top-level submenu must be removed"
+        );
+        assert!(
+            harness.query_by_label("Settings").is_none(),
+            "nested Settings submenu must be replaced by direct Settings… row"
+        );
+        assert!(harness.query_by_label_contains("Settings…").is_some());
+        assert!(harness.query_by_label("Keyboard Shortcuts…").is_some());
+        assert!(harness.query_by_label("About Wooly Docs…").is_some());
+
+        // File -> New from Template consolidates templates + Browse Templates…
+        harness.get_by_label("File").hover();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("New from Template").is_some());
+        assert!(harness.query_by_label("Templates").is_none());
+        assert!(harness.query_by_label_contains("New from Template…").is_none());
+
+        harness.get_by_label("New from Template").hover();
+        harness.run_steps(3);
+        for tmpl in DocTemplate::ALL {
+            assert!(
+                harness.query_by_label(tmpl.label()).is_some(),
+                "missing template {} in New from Template submenu",
+                tmpl.label()
+            );
+        }
+        assert!(harness.query_by_label_contains("Browse Templates…").is_some());
+
+        // Format -> compact 8 rows, Format -> Text submenu stays < 260px wide
+        harness.get_by_label("Format").hover();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Text").is_some());
+        assert!(harness.query_by_label("Paragraph Style").is_some());
+        assert!(harness.query_by_label("Align").is_some());
+        assert!(harness.query_by_label("Lists").is_some());
+        assert!(harness.query_by_label("Line Spacing").is_some());
+        assert!(harness.query_by_label_contains("Indent").is_some());
+        assert!(harness.query_by_label_contains("Outdent").is_some());
+        assert!(harness.query_by_label_contains("Clear Formatting").is_some());
+        assert!(harness.query_by_label("Style").is_none());
+
+        harness.get_by_label("Text").hover();
+        harness.run_steps(3);
+        for label in [
+            "Bold",
+            "Italic",
+            "Underline",
+            "Strikethrough",
+            "Inline Code",
+            "Superscript",
+            "Subscript",
+        ] {
+            let node = harness.get_by_label_contains(label);
+            let w = node.rect().width();
+            assert!(
+                w < 260.0,
+                "Format -> Text item {label:?} must stay compact (<260px on 900x600), got {w}px"
+            );
+        }
+
+        // View -> compact (<260px), absorbs Word Count…, shortens Zen Mode, groups Page Layout
+        harness.get_by_label("View").hover();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Paper Appearance").is_none());
+        assert!(harness.query_by_label_contains("Zen Mode (Hide Sidebars)").is_none());
+        for label in [
+            "Zoom In",
+            "Zoom Out",
+            "Zoom 100%",
+            "Fit to Width",
+            "Page Layout",
+            "Ruler",
+            "Formatting Marks",
+            "Outline Sidebar",
+            "Inspector Panel",
+            "Zen Mode",
+            "Focus Mode",
+            "Word Count…",
+        ] {
+            let node = harness.get_by_label_contains(label);
+            let w = node.rect().width();
+            assert!(
+                w < 260.0,
+                "View item {label:?} must stay compact (<260px on 900x600), got {w}px"
+            );
+        }
+
+        // View -> Page Layout contains Paginated, Pageless, and Paper: White / Sepia / Dark
+        harness.get_by_label("Page Layout").hover();
+        harness.run_steps(3);
+        for label in [
+            "Paginated",
+            "Pageless",
+            "Paper: White",
+            "Paper: Sepia",
+            "Paper: Dark",
+        ] {
+            let node = harness.get_by_label(label);
+            assert_eq!(node.accesskit_node().role(), egui::accesskit::Role::MenuItemCheckBox);
+            assert!(
+                node.rect().width() < 260.0,
+                "Page Layout item {label:?} must stay compact"
+            );
+        }
+
+        // Clicking Settings… emits TopBarAction::ShowSettingsDialog
+        harness.get_by_label_contains("Settings…").click();
+        harness.run_steps(2);
+        assert!(harness
+            .state()
+            .actions
+            .contains(&TopBarAction::ShowSettingsDialog));
     }
 }
